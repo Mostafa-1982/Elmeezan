@@ -1,8 +1,9 @@
-import { useEffect } from 'react';
+import { Fragment, useEffect } from 'react';
 import { AlertTriangle, Check, ChevronDown, ChevronLeft, ChevronRight } from 'lucide-react';
 import type { Language, TranslationBundle } from '../i18n/translations';
 import {
   BOQ_CATEGORIES,
+  FINISHING_SUBSECTIONS,
   type BoqAuditStatus,
   type BoqItem,
 } from '../types/boq';
@@ -44,6 +45,31 @@ function auditTextClass(status: BoqAuditStatus): string {
   }
 }
 
+function groupCategory07Rows(catItems: BoqItem[]): Array<{
+  subId: string | null;
+  label: string | null;
+  rows: BoqItem[];
+}> {
+  const groups: Array<{ subId: string | null; label: string | null; rows: BoqItem[] }> = [];
+  for (const sub of FINISHING_SUBSECTIONS) {
+    const matched = catItems.filter((it) => it.subCategory === sub.id);
+    if (matched.length > 0) {
+      groups.push({
+        subId: sub.id,
+        label: `${sub.nameEn} | ${sub.nameAr}`,
+        rows: matched,
+      });
+    }
+  }
+  const rest = catItems.filter(
+    (it) => it.subCategory !== '7.1' && it.subCategory !== '7.2' && it.subCategory !== '7.3'
+  );
+  if (rest.length > 0) {
+    groups.push({ subId: null, label: null, rows: rest });
+  }
+  return groups;
+}
+
 export function BoqCategoryAccordion({
   t,
   lang,
@@ -74,6 +100,14 @@ export function BoqCategoryAccordion({
         items.some((item) => item.categoryId === cat.id)
       );
 
+  const subTotalExcludingVat = items.reduce(
+    (sum, it) =>
+      sum + (it.responsibility === 'by_owner' ? 0 : it.quantity * it.unitPrice),
+    0
+  );
+  const vatFivePercent = subTotalExcludingVat * 0.05;
+  const grandTotalIncludingVat = subTotalExcludingVat + vatFivePercent;
+
   if (categoriesToRender.length === 0) {
     return (
       <div className="py-12 px-6 text-center space-y-2">
@@ -87,6 +121,208 @@ export function BoqCategoryAccordion({
     );
   }
 
+  const renderItemRow = (item: BoqItem, serialIndex: number) => {
+    const isByOwner = item.responsibility === 'by_owner';
+    const isSelected = selectedItemId === item.id;
+    const lineTotal = isByOwner ? 0 : item.quantity * item.unitPrice;
+    const displaySn = item.code || String(serialIndex + 1);
+
+    return (
+      <tr
+        key={item.id}
+        id={`boq-row-${item.id}`}
+        onClick={() => onSelectItem?.(item.id)}
+        className={`align-top transition-colors ${
+          isSelected
+            ? 'bg-[#C59B4E]/15 dark:bg-[#C59B4E]/15 ring-1 ring-inset ring-[#C59B4E]'
+            : 'hover:bg-slate-50/70 dark:hover:bg-[#090D16]/40'
+        }`}
+      >
+        {/* 1. SN */}
+        <td className="py-2.5 px-3 whitespace-nowrap">
+          <span
+            dir="ltr"
+            className="font-mono font-semibold text-slate-700 dark:text-slate-300"
+          >
+            {displaySn}
+          </span>
+        </td>
+
+        {/* 2. DESCRIPTION (English) + Conflict Alert */}
+        <td className="py-2.5 px-3 space-y-1 min-w-[200px]">
+          <p
+            dir="ltr"
+            className="font-semibold text-slate-900 dark:text-slate-100 leading-snug text-start"
+          >
+            {item.nameEn}
+          </p>
+
+          {item.conflicts.length > 0 && (
+            <div className="mt-1.5 p-2 rounded-lg border border-amber-500/40 bg-amber-500/10 text-[11px] text-amber-800 dark:text-amber-300 space-y-1">
+              <div className="flex items-center justify-between gap-2 font-semibold">
+                <span className="inline-flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>{t.boq.conflictAlertTitle}</span>
+                </span>
+                {item.auditStatus === 'needs_audit' && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onResolveAudit(item.id);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-500/50 hover:bg-amber-500/20 text-[10px] font-semibold cursor-pointer"
+                  >
+                    <Check className="w-3 h-3" />
+                    <span>{t.boq.confirmAuditBtn}</span>
+                  </button>
+                )}
+              </div>
+              {item.conflicts.map((c, idx) => (
+                <p key={idx} className="leading-snug">
+                  <span dir="ltr" className="font-mono font-semibold">
+                    [{c.fileName} · {t.boq.pageLabel} {c.pageNumber}]
+                  </span>{' '}
+                  {lang === 'ar' ? c.noteAr : c.noteEn}
+                </p>
+              ))}
+            </div>
+          )}
+        </td>
+
+        {/* 3. الوصف (عربي) */}
+        <td className="py-2.5 px-3 min-w-[200px]">
+          <p
+            dir="rtl"
+            className="font-semibold text-slate-900 dark:text-slate-100 leading-snug text-start"
+          >
+            {item.nameAr}
+          </p>
+        </td>
+
+        {/* 4. UNIT */}
+        <td className="py-2.5 px-3 whitespace-nowrap">
+          <span
+            dir="ltr"
+            className="font-mono font-medium text-slate-700 dark:text-slate-300"
+          >
+            {item.unit}
+          </span>
+        </td>
+
+        {/* 5. P.S / P.C Rate (AED) */}
+        <td className="py-2.5 px-3 text-end whitespace-nowrap">
+          {item.psPcRate !== null ? (
+            <span
+              dir="ltr"
+              className="font-mono tabular-nums font-medium text-[#C59B4E]"
+            >
+              {formatAed(item.psPcRate)}
+            </span>
+          ) : (
+            <span className="text-slate-400">—</span>
+          )}
+        </td>
+
+        {/* 6. QTY */}
+        <td className="py-2.5 px-3 text-end whitespace-nowrap">
+          <input
+            type="number"
+            min={0}
+            step="any"
+            dir="ltr"
+            aria-label={`${t.boq.colQty} - ${item.nameEn}`}
+            value={item.quantity}
+            onChange={(e) => {
+              const val = parseFloat(e.target.value);
+              onUpdateQuantity(
+                item.id,
+                Number.isFinite(val) && val >= 0 ? val : 0
+              );
+            }}
+            className="w-24 px-2 py-1 text-end font-mono tabular-nums text-xs bg-slate-50 dark:bg-[#090D16] border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#38BDF8]"
+          />
+        </td>
+
+        {/* 7. RATE (AED) */}
+        <td className="py-2.5 px-3 text-end whitespace-nowrap">
+          <input
+            type="number"
+            min={0}
+            step="any"
+            dir="ltr"
+            disabled={isByOwner}
+            aria-label={`${t.boq.colUnitPrice} - ${item.nameEn}`}
+            value={isByOwner ? 0 : item.unitPrice}
+            onChange={(e) => {
+              const val = parseFloat(e.target.value);
+              onUpdateUnitPrice(
+                item.id,
+                Number.isFinite(val) && val >= 0 ? val : 0
+              );
+            }}
+            className="w-24 px-2 py-1 text-end font-mono tabular-nums text-xs bg-slate-50 dark:bg-[#090D16] border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#C59B4E] disabled:opacity-50"
+          />
+        </td>
+
+        {/* 8. TOTAL AMOUNT (AED) */}
+        <td className="py-2.5 px-3 text-end whitespace-nowrap">
+          <span
+            dir="ltr"
+            className={`font-mono tabular-nums font-bold ${
+              isByOwner
+                ? 'text-slate-400'
+                : 'text-slate-900 dark:text-white'
+            }`}
+          >
+            {formatAed(lineTotal)}
+          </span>
+        </td>
+
+        {/* 9. الحالة */}
+        <td className="py-2.5 px-3 whitespace-nowrap space-y-1">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleResponsibility(item.id);
+            }}
+            className={`px-2.5 py-1 rounded-md border text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+              isByOwner
+                ? 'border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-[#090D16] text-slate-700 dark:text-slate-300'
+                : 'border-[#C59B4E]/60 bg-[#C59B4E]/15 text-[#9a732b] dark:text-[#C59B4E]'
+            }`}
+          >
+            {isByOwner ? t.boq.statusByOwnerBtn : t.boq.statusPricedBtn}
+          </button>
+          <div
+            className={`text-[11px] font-medium ${auditTextClass(
+              item.auditStatus
+            )}`}
+          >
+            {t.boq.auditLabels[item.auditStatus]}
+          </div>
+        </td>
+
+        {/* 10. رقم الصفحة المصدر */}
+        <td className="py-2.5 px-3 whitespace-nowrap text-[11px] text-slate-500 dark:text-slate-400">
+          <div className="flex flex-col gap-0.5">
+            <span
+              dir="ltr"
+              className="font-mono font-semibold text-[#38BDF8] truncate max-w-[140px]"
+              title={item.sourceFile.fileName}
+            >
+              {item.sourceFile.fileName}
+            </span>
+            <span dir="ltr" className="font-mono tabular-nums">
+              {t.boq.pageLabel} {item.sourceFile.pageNumber}
+            </span>
+          </div>
+        </td>
+      </tr>
+    );
+  };
+
   return (
     <div className="divide-y divide-slate-200 dark:divide-slate-800">
       {categoriesToRender.map((cat) => {
@@ -94,7 +330,8 @@ export function BoqCategoryAccordion({
         const isExpanded = Boolean(expandedCategories[cat.id]);
         const catSubtotal = catItems.reduce(
           (sum, it) =>
-            sum + (it.responsibility === 'by_owner' ? 0 : it.quantity * it.unitPrice),
+            sum +
+            (it.responsibility === 'by_owner' ? 0 : it.quantity * it.unitPrice),
           0
         );
         const catConflicts = catItems.reduce(
@@ -148,7 +385,10 @@ export function BoqCategoryAccordion({
                 )}
 
                 <span className="text-slate-500 dark:text-slate-400">
-                  <span dir="ltr" className="font-mono tabular-nums font-semibold text-slate-700 dark:text-slate-300">
+                  <span
+                    dir="ltr"
+                    className="font-mono tabular-nums font-semibold text-slate-700 dark:text-slate-300"
+                  >
                     {catItems.length}
                   </span>{' '}
                   {t.boq.itemsUnit}
@@ -156,7 +396,7 @@ export function BoqCategoryAccordion({
 
                 <span
                   dir="ltr"
-                  className="font-mono tabular-nums font-bold text-slate-900 dark:text-white min-w-[110px] text-end"
+                  className="font-mono tabular-nums font-bold text-slate-900 dark:text-white min-w-[115px] text-end"
                 >
                   AED {formatAed(catSubtotal)}
                 </span>
@@ -169,8 +409,8 @@ export function BoqCategoryAccordion({
                 {catItems.length === 0 ? (
                   <div className="px-6 py-4 text-xs text-slate-500 dark:text-slate-400">
                     {lang === 'ar'
-                      ? 'لا توجد بنود مستخلصة ضمن هذه الفئة حتى الآن.'
-                      : 'No extracted line items in this category yet.'}
+                      ? 'لا توجد بنود مستخلصة ضمن هذا القسم حتى الآن.'
+                      : 'No extracted line items in this section yet.'}
                   </div>
                 ) : (
                   <table className="w-full text-xs border-collapse">
@@ -179,218 +419,77 @@ export function BoqCategoryAccordion({
                         <th className="py-2 px-3 font-semibold text-start whitespace-nowrap">
                           {t.boq.colCode}
                         </th>
-                        <th className="py-2 px-3 font-semibold text-start min-w-[230px]">
-                          {t.boq.colDesc}
+                        <th className="py-2 px-3 font-semibold text-start min-w-[200px]">
+                          {t.boq.colDescEn}
+                        </th>
+                        <th className="py-2 px-3 font-semibold text-start min-w-[200px]">
+                          {t.boq.colDescAr}
                         </th>
                         <th className="py-2 px-3 font-semibold text-start whitespace-nowrap">
                           {t.boq.colUnit}
                         </th>
                         <th className="py-2 px-3 font-semibold text-end whitespace-nowrap">
-                          {t.boq.colQty}
+                          {t.boq.colPsPc}
                         </th>
                         <th className="py-2 px-3 font-semibold text-end whitespace-nowrap">
-                          {t.boq.colPsPc}
+                          {t.boq.colQty}
                         </th>
                         <th className="py-2 px-3 font-semibold text-end whitespace-nowrap">
                           {t.boq.colUnitPrice}
                         </th>
-                        <th className="py-2 px-3 font-semibold text-start whitespace-nowrap">
-                          {t.boq.colStatusToggle}
-                        </th>
                         <th className="py-2 px-3 font-semibold text-end whitespace-nowrap">
                           {t.boq.colTotal}
                         </th>
+                        <th className="py-2 px-3 font-semibold text-start whitespace-nowrap">
+                          {t.boq.colStatusToggle}
+                        </th>
+                        <th className="py-2 px-3 font-semibold text-start whitespace-nowrap">
+                          {t.boq.colSourcePage}
+                        </th>
                       </tr>
                     </thead>
+
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-                      {catItems.map((item) => {
-                        const isByOwner = item.responsibility === 'by_owner';
-                        const isSelected = selectedItemId === item.id;
-                        const lineTotal = isByOwner
-                          ? 0
-                          : item.quantity * item.unitPrice;
-
-                        return (
-                          <tr
-                            key={item.id}
-                            id={`boq-row-${item.id}`}
-                            onClick={() => onSelectItem?.(item.id)}
-                            className={`align-top transition-colors ${
-                              isSelected
-                                ? 'bg-[#C59B4E]/15 dark:bg-[#C59B4E]/15 ring-1 ring-inset ring-[#C59B4E]'
-                                : 'hover:bg-slate-50/70 dark:hover:bg-[#090D16]/40'
-                            }`}
-                          >
-                            {/* Code */}
-                            <td className="py-2.5 px-3 whitespace-nowrap">
-                              <span
-                                dir="ltr"
-                                className="font-mono font-semibold text-slate-700 dark:text-slate-300"
-                              >
-                                {item.code}
-                              </span>
-                            </td>
-
-                            {/* Name (AR/EN) + Source File & Page + Conflict Alert */}
-                            <td className="py-2.5 px-3 space-y-1">
-                              <p className="font-semibold text-slate-900 dark:text-slate-100 leading-snug">
-                                {item.nameAr}
-                              </p>
-                              <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                                {item.nameEn}
-                              </p>
-                              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                                <span>{t.boq.sourceLabel}</span>
-                                <span
-                                  dir="ltr"
-                                  className="font-mono text-[#38BDF8]"
-                                >
-                                  {item.sourceFile.fileName}
-                                </span>
-                                <span aria-hidden="true">·</span>
-                                <span dir="ltr" className="font-mono">
-                                  {t.boq.pageLabel} {item.sourceFile.pageNumber}
-                                </span>
-                              </div>
-
-                              {item.conflicts.length > 0 && (
-                                <div className="mt-1.5 p-2 rounded-lg border border-amber-500/40 bg-amber-500/10 text-[11px] text-amber-800 dark:text-amber-300 space-y-1">
-                                  <div className="flex items-center justify-between gap-2 font-semibold">
-                                    <span className="inline-flex items-center gap-1.5">
-                                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                                      <span>{t.boq.conflictAlertTitle}</span>
-                                    </span>
-                                    {item.auditStatus === 'needs_audit' && (
-                                      <button
-                                        type="button"
-                                        onClick={() => onResolveAudit(item.id)}
-                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-500/50 hover:bg-amber-500/20 text-[10px] font-semibold cursor-pointer"
-                                      >
-                                        <Check className="w-3 h-3" />
-                                        <span>{t.boq.confirmAuditBtn}</span>
-                                      </button>
-                                    )}
-                                  </div>
-                                  {item.conflicts.map((c, idx) => (
-                                    <p key={idx} className="leading-snug">
-                                      <span dir="ltr" className="font-mono font-semibold">
-                                        [{c.fileName} · {t.boq.pageLabel} {c.pageNumber}]
-                                      </span>{' '}
-                                      {lang === 'ar' ? c.noteAr : c.noteEn}
-                                    </p>
-                                  ))}
-                                </div>
+                      {cat.id === '07'
+                        ? groupCategory07Rows(catItems).map((group, gIdx) => (
+                            <Fragment key={group.subId ?? `rest-${gIdx}`}>
+                              {group.label && (
+                                <tr className="bg-slate-100/70 dark:bg-[#090D16]/60">
+                                  <td
+                                    colSpan={10}
+                                    className="py-1.5 px-3 text-[11px] font-bold text-[#38BDF8]"
+                                  >
+                                    {group.label}
+                                  </td>
+                                </tr>
                               )}
-                            </td>
-
-                            {/* Unit */}
-                            <td className="py-2.5 px-3 whitespace-nowrap">
-                              <span
-                                dir="ltr"
-                                className="font-mono text-slate-600 dark:text-slate-300"
-                              >
-                                {item.unit}
-                              </span>
-                            </td>
-
-                            {/* Editable Quantity */}
-                            <td className="py-2.5 px-3 text-end whitespace-nowrap">
-                              <input
-                                type="number"
-                                min={0}
-                                step="any"
-                                dir="ltr"
-                                aria-label={`${t.boq.colQty} - ${item.nameEn}`}
-                                value={item.quantity}
-                                onChange={(e) => {
-                                  const val = parseFloat(e.target.value);
-                                  onUpdateQuantity(
-                                    item.id,
-                                    Number.isFinite(val) && val >= 0 ? val : 0
-                                  );
-                                }}
-                                className="w-24 px-2 py-1 text-end font-mono tabular-nums text-xs bg-slate-50 dark:bg-[#090D16] border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#38BDF8]"
-                              />
-                            </td>
-
-                            {/* PS/PC Reference Rate */}
-                            <td className="py-2.5 px-3 text-end whitespace-nowrap">
-                              {item.psPcRate !== null ? (
-                                <span
-                                  dir="ltr"
-                                  className="font-mono tabular-nums text-[#C59B4E]"
-                                >
-                                  AED {formatAed(item.psPcRate)}
-                                </span>
-                              ) : (
-                                <span className="text-slate-400">—</span>
+                              {group.rows.map((item, idx) =>
+                                renderItemRow(item, idx)
                               )}
-                            </td>
-
-                            {/* Unit Price (AED) */}
-                            <td className="py-2.5 px-3 text-end whitespace-nowrap">
-                              <input
-                                type="number"
-                                min={0}
-                                step="any"
-                                dir="ltr"
-                                disabled={isByOwner}
-                                aria-label={`${t.boq.colUnitPrice} - ${item.nameEn}`}
-                                value={isByOwner ? 0 : item.unitPrice}
-                                onChange={(e) => {
-                                  const val = parseFloat(e.target.value);
-                                  onUpdateUnitPrice(
-                                    item.id,
-                                    Number.isFinite(val) && val >= 0 ? val : 0
-                                  );
-                                }}
-                                className="w-24 px-2 py-1 text-end font-mono tabular-nums text-xs bg-slate-50 dark:bg-[#090D16] border border-slate-200 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#C59B4E] disabled:opacity-50"
-                              />
-                            </td>
-
-                            {/* Responsibility Toggle + Audit Status */}
-                            <td className="py-2.5 px-3 whitespace-nowrap space-y-1">
-                              <button
-                                type="button"
-                                onClick={() => onToggleResponsibility(item.id)}
-                                className={`px-2.5 py-1 rounded-md border text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                                  isByOwner
-                                    ? 'border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-[#090D16] text-slate-700 dark:text-slate-300'
-                                    : 'border-[#C59B4E]/60 bg-[#C59B4E]/15 text-[#9a732b] dark:text-[#C59B4E]'
-                                }`}
-                              >
-                                {isByOwner ? (
-                                  <span dir="ltr">{t.boq.statusByOwnerBtn}</span>
-                                ) : (
-                                  t.boq.statusPricedBtn
-                                )}
-                              </button>
-                              <div
-                                className={`text-[11px] font-medium ${auditTextClass(
-                                  item.auditStatus
-                                )}`}
-                              >
-                                {t.boq.auditLabels[item.auditStatus]}
-                              </div>
-                            </td>
-
-                            {/* Total Amount (AED) */}
-                            <td className="py-2.5 px-3 text-end whitespace-nowrap">
-                              <span
-                                dir="ltr"
-                                className={`font-mono tabular-nums font-bold ${
-                                  isByOwner
-                                    ? 'text-slate-400'
-                                    : 'text-slate-900 dark:text-white'
-                                }`}
-                              >
-                                AED {formatAed(lineTotal)}
-                              </span>
-                            </td>
-                          </tr>
-                        );
-                      })}
+                            </Fragment>
+                          ))
+                        : catItems.map((item, idx) => renderItemRow(item, idx))}
                     </tbody>
+
+                    <tfoot>
+                      <tr className="border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-[#090D16]/50">
+                        <td
+                          colSpan={7}
+                          className="py-2 px-3 text-end text-xs font-bold text-slate-700 dark:text-slate-300"
+                        >
+                          {t.boq.sectionTotalLabel} ({cat.code})
+                        </td>
+                        <td className="py-2 px-3 text-end whitespace-nowrap">
+                          <span
+                            dir="ltr"
+                            className="font-mono tabular-nums font-bold text-xs text-[#C59B4E]"
+                          >
+                            AED {formatAed(catSubtotal)}
+                          </span>
+                        </td>
+                        <td colSpan={2} />
+                      </tr>
+                    </tfoot>
                   </table>
                 )}
               </div>
@@ -398,6 +497,47 @@ export function BoqCategoryAccordion({
           </div>
         );
       })}
+
+      {/* Overall BOQ Financial Totals Summary Bar */}
+      {items.length > 0 && (
+        <div className="p-4 sm:p-5 bg-slate-50/90 dark:bg-[#090D16]/90 border-t border-slate-200 dark:border-slate-800">
+          <div className="max-w-xl ms-auto space-y-2 text-xs">
+            <div className="flex items-center justify-between gap-4">
+              <span className="font-semibold text-slate-700 dark:text-slate-300">
+                {t.boq.subTotalExclVatLabel}
+              </span>
+              <span
+                dir="ltr"
+                className="font-mono tabular-nums font-bold text-sm text-slate-900 dark:text-white"
+              >
+                AED {formatAed(subTotalExcludingVat)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <span className="font-semibold text-slate-700 dark:text-slate-300">
+                {t.boq.vat5Label}
+              </span>
+              <span
+                dir="ltr"
+                className="font-mono tabular-nums font-bold text-sm text-[#38BDF8]"
+              >
+                AED {formatAed(vatFivePercent)}
+              </span>
+            </div>
+            <div className="pt-2 border-t border-slate-200 dark:border-slate-700 flex items-center justify-between gap-4">
+              <span className="font-bold text-slate-900 dark:text-white">
+                {t.boq.grandTotalInclVatLabel}
+              </span>
+              <span
+                dir="ltr"
+                className="font-mono tabular-nums font-bold text-base text-[#C59B4E]"
+              >
+                AED {formatAed(grandTotalIncludingVat)}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

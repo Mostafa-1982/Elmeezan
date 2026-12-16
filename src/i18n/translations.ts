@@ -21,6 +21,23 @@ export interface TranslationBundle {
     exportExcel: string;
     exportPdf: string;
     exportingPdf: string;
+    printBoq: string;
+    saveToClientFolder: string;
+    savingToFolder: string;
+  };
+  projectInfo: {
+    cardTitle: string;
+    cardHint: string;
+    clientName: string;
+    clientPlaceholder: string;
+    consultantName: string;
+    consultantPlaceholder: string;
+    projectDescription: string;
+    projectDescPlaceholder: string;
+    issueDate: string;
+    folderSaveSuccess: string;
+    folderFallbackDownload: string;
+    folderSaveCancelled: string;
   };
   boq: {
     sectionTitle: string;
@@ -54,13 +71,19 @@ export interface TranslationBundle {
     boqEmptyTitle: string;
     boqEmptyDesc: string;
     colCode: string;
-    colDesc: string;
+    colDescEn: string;
+    colDescAr: string;
     colUnit: string;
-    colQty: string;
     colPsPc: string;
+    colQty: string;
     colUnitPrice: string;
-    colStatusToggle: string;
     colTotal: string;
+    colStatusToggle: string;
+    colSourcePage: string;
+    sectionTotalLabel: string;
+    subTotalExclVatLabel: string;
+    vat5Label: string;
+    grandTotalInclVatLabel: string;
     statusPricedBtn: string;
     statusByOwnerBtn: string;
     auditLabels: {
@@ -106,6 +129,23 @@ export interface TranslationBundle {
     };
     pagesCountUnit: string;
     filesCountUnit: string;
+    smartCompressionLabel: string;
+    smartCompressionCompressing: string;
+    saveCompressedFolderBtn: string;
+    savingCompressedBtn: string;
+    downloadSingleCompressedBtn: string;
+    compressionSavedWord: string;
+    compressionKeptOriginal: string;
+    compressedSaveSuccess: string;
+    compressedZipFallback: string;
+    missingApiKeyTitle: string;
+    openTempKeyModalBtn: string;
+    tempKeyModalTitle: string;
+    tempKeyModalDesc: string;
+    tempKeyPlaceholder: string;
+    tempKeySaveBtn: string;
+    tempKeyClearBtn: string;
+    tempKeyCloseBtn: string;
   };
   bim: {
     sectionTitle: string;
@@ -172,6 +212,23 @@ export const TRANSLATIONS: Record<Language, TranslationBundle> = {
       exportExcel: 'تصدير Excel',
       exportPdf: 'تصدير PDF',
       exportingPdf: 'جارٍ التصدير...',
+      printBoq: 'طباعة BOQ',
+      saveToClientFolder: 'حفظ في مجلد العميل',
+      savingToFolder: 'جارٍ الحفظ...',
+    },
+    projectInfo: {
+      cardTitle: 'بيانات المشروع للتصدير والطباعة',
+      cardHint: 'تُدرج في أعلى ملف Excel ونسخة الطباعة، وتُستخدم في تسمية الملف ومجلد العميل تلقائياً',
+      clientName: 'اسم العميل',
+      clientPlaceholder: 'مثال: محمد علي المنصوري',
+      consultantName: 'اسم الاستشاري',
+      consultantPlaceholder: 'اختياري — يُعرض (—) إذا تُرك فارغاً',
+      projectDescription: 'بيان المشروع',
+      projectDescPlaceholder: 'مثال: فيلا سكنية أرضي + أول + سور خارجي',
+      issueDate: 'تاريخ الإصدار',
+      folderSaveSuccess: 'تم حفظ ملف BOQ وملف بيانات_المشروع.txt بنجاح داخل مجلد العميل:',
+      folderFallbackDownload: 'متصفحك أو نافذة العرض لا تدعم اختيار المجلدات مباشرة؛ تم تنزيل ملف Excel مباشرةً:',
+      folderSaveCancelled: 'تم إلغاء اختيار المجلد.',
     },
     boq: {
       sectionTitle: 'حساب الكميات الهندسية وكتالوج الفئات الـ 16',
@@ -207,16 +264,22 @@ export const TRANSLATIONS: Record<Language, TranslationBundle> = {
       boqEmptyTitle: 'كتالوج الكميات بانتظار تحليل أول ملف PDF',
       boqEmptyDesc:
         'اسحب ملفاً واحداً أو عدة ملفات PDF أعلاه ليقوم محرك الميزان باستخلاص البنود وتوجيهها تلقائياً إلى الفئات الـ 16 مع منع التكرار.',
-      colCode: 'الكود',
-      colDesc: 'البند (عربي / إنجليزي)',
-      colUnit: 'الوحدة',
-      colQty: 'الكمية',
-      colPsPc: 'مرجع PS/PC',
-      colUnitPrice: 'سعر الوحدة (AED)',
-      colStatusToggle: 'المسؤولية / الحالة',
-      colTotal: 'الإجمالي (AED)',
+      colCode: 'SN',
+      colDescEn: 'DESCRIPTION (English)',
+      colDescAr: 'الوصف (عربي)',
+      colUnit: 'UNIT',
+      colPsPc: 'P.S / P.C Rate (AED)',
+      colQty: 'QTY',
+      colUnitPrice: 'RATE (AED)',
+      colTotal: 'TOTAL AMOUNT (AED)',
+      colStatusToggle: 'الحالة',
+      colSourcePage: 'رقم الصفحة المصدر',
+      sectionTotalLabel: 'إجمالي القسم',
+      subTotalExclVatLabel: 'SUB TOTAL EXCLUDING VAT · المجموع الفرعي قبل الضريبة',
+      vat5Label: 'VAT 5% · ضريبة القيمة المضافة',
+      grandTotalInclVatLabel: 'GRAND TOTAL INCLUDING 5% VAT · الإجمالي النهائي',
       statusPricedBtn: 'مسعّر',
-      statusByOwnerBtn: 'على المالك = 0.00',
+      statusByOwnerBtn: 'على المالك',
       auditLabels: {
         needs_audit: 'يحتاج تدقيق',
         estimated: 'تقديري',
@@ -262,6 +325,25 @@ export const TRANSLATIONS: Record<Language, TranslationBundle> = {
       },
       pagesCountUnit: 'صفحة',
       filesCountUnit: 'ملفات',
+      smartCompressionLabel: 'ضغط ذكي تلقائي مع الحفاظ على الدقة',
+      smartCompressionCompressing: 'جاري فحص وضغط الملفات محلياً (Vector / Scanned)...',
+      saveCompressedFolderBtn: 'حفظ الملفات المضغوطة في مجلد المشاريع',
+      savingCompressedBtn: 'جارٍ الحفظ...',
+      downloadSingleCompressedBtn: 'تنزيل المضغوط',
+      compressionSavedWord: 'توفير',
+      compressionKeptOriginal: 'تم الاحتفاظ بالأصل',
+      compressedSaveSuccess: 'تم حفظ الملفات المضغوطة وملف بيانات_المشروع.txt في:',
+      compressedZipFallback: 'تم تنزيل حزمة الملفات المضغوطة كملف ZIP:',
+      missingApiKeyTitle:
+        'مفتاح Gemini API غير مهيأ على الخادم، وتم إيقاف التحليل فوراً لتفادي تكرار الفشل. يمكنك إدخال مفتاح مؤقت للجلسة الحالية فقط.',
+      openTempKeyModalBtn: 'إدخال مفتاح Gemini مؤقت',
+      tempKeyModalTitle: 'إدخال مفتاح Gemini API مؤقت للجلسة',
+      tempKeyModalDesc:
+        'يُستخدم هذا المفتاح عند غياب متغير البيئة على الخادم، ويُحفظ محلياً في sessionStorage فقط لهذه الجلسة ولا يُرسل إلا لطلب تحليل المخططات.',
+      tempKeyPlaceholder: 'أدخل مفتاح Gemini API (AIza...)',
+      tempKeySaveBtn: 'حفظ للجلسة الحالية',
+      tempKeyClearBtn: 'مسح المفتاح المؤقت',
+      tempKeyCloseBtn: 'إغلاق',
     },
     bim: {
       sectionTitle: 'منصة العرض الهندسي التفاعلي (3D / 4D / 5D BIM)',
@@ -333,6 +415,23 @@ export const TRANSLATIONS: Record<Language, TranslationBundle> = {
       exportExcel: 'Export Excel',
       exportPdf: 'Export PDF',
       exportingPdf: 'Exporting...',
+      printBoq: 'Print BOQ',
+      saveToClientFolder: 'Save to Client Folder',
+      savingToFolder: 'Saving...',
+    },
+    projectInfo: {
+      cardTitle: 'Project Metadata for Export & Print',
+      cardHint: 'Included at the top of Excel/Print outputs and used for BOQ file naming & client folder save',
+      clientName: 'Client Name',
+      clientPlaceholder: 'e.g. Mohammed Ali Al Mansoori',
+      consultantName: 'Consultant Name',
+      consultantPlaceholder: 'Optional — displays (—) if empty',
+      projectDescription: 'Project Description',
+      projectDescPlaceholder: 'e.g. G+1 Residential Villa & Boundary Wall',
+      issueDate: 'Issue Date',
+      folderSaveSuccess: 'Saved BOQ Excel and بيانات_المشروع.txt into client folder:',
+      folderFallbackDownload: 'Folder picker unavailable in this browser/frame; downloaded Excel directly:',
+      folderSaveCancelled: 'Folder selection cancelled.',
     },
     boq: {
       sectionTitle: 'Quantity Takeoff & 16-Category Standard Catalog',
@@ -368,16 +467,22 @@ export const TRANSLATIONS: Record<Language, TranslationBundle> = {
       boqEmptyTitle: 'BOQ catalog awaiting first PDF drawing',
       boqEmptyDesc:
         'Drop one or more engineering PDFs above to extract, classify into the 16 categories, and prevent duplicate shared items.',
-      colCode: 'Code',
-      colDesc: 'Item (AR / EN)',
-      colUnit: 'Unit',
-      colQty: 'Qty',
-      colPsPc: 'PS/PC Ref',
-      colUnitPrice: 'Unit Rate (AED)',
-      colStatusToggle: 'Responsibility / Status',
-      colTotal: 'Amount (AED)',
+      colCode: 'SN',
+      colDescEn: 'DESCRIPTION (English)',
+      colDescAr: 'الوصف (عربي)',
+      colUnit: 'UNIT',
+      colPsPc: 'P.S / P.C Rate (AED)',
+      colQty: 'QTY',
+      colUnitPrice: 'RATE (AED)',
+      colTotal: 'TOTAL AMOUNT (AED)',
+      colStatusToggle: 'Status',
+      colSourcePage: 'Source Page',
+      sectionTotalLabel: 'Section Total',
+      subTotalExclVatLabel: 'SUB TOTAL EXCLUDING VAT',
+      vat5Label: 'VAT 5%',
+      grandTotalInclVatLabel: 'GRAND TOTAL INCLUDING 5% VAT',
       statusPricedBtn: 'Priced',
-      statusByOwnerBtn: 'By Owner = 0.00',
+      statusByOwnerBtn: 'By Owner',
       auditLabels: {
         needs_audit: 'Needs Audit',
         estimated: 'Estimated',
@@ -423,6 +528,25 @@ export const TRANSLATIONS: Record<Language, TranslationBundle> = {
       },
       pagesCountUnit: 'pages',
       filesCountUnit: 'files',
+      smartCompressionLabel: 'Auto Smart Compression (Preserve Precision)',
+      smartCompressionCompressing: 'Inspecting & compressing PDFs locally (Vector / Scanned)...',
+      saveCompressedFolderBtn: 'Save Compressed Files to Projects Folder',
+      savingCompressedBtn: 'Saving...',
+      downloadSingleCompressedBtn: 'Download Compressed',
+      compressionSavedWord: 'Saved',
+      compressionKeptOriginal: 'Original Kept',
+      compressedSaveSuccess: 'Saved compressed PDFs and بيانات_المشروع.txt to:',
+      compressedZipFallback: 'Downloaded compressed drawings archive as ZIP:',
+      missingApiKeyTitle:
+        'Gemini API key is not configured on the server. Analysis halted immediately to prevent repeated failures; you may enter a session-only key.',
+      openTempKeyModalBtn: 'Enter Temporary Gemini Key',
+      tempKeyModalTitle: 'Temporary Session Gemini API Key',
+      tempKeyModalDesc:
+        'Used only when the server environment key is missing. Stored strictly in sessionStorage for this tab and sent only to drawing analysis requests.',
+      tempKeyPlaceholder: 'Enter Gemini API key (AIza...)',
+      tempKeySaveBtn: 'Save for Session',
+      tempKeyClearBtn: 'Clear Key',
+      tempKeyCloseBtn: 'Close',
     },
     bim: {
       sectionTitle: 'Interactive 3D / 4D / 5D BIM Viewport',

@@ -5,6 +5,12 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
+import {
+  APPROVED_BOQ_UNITS,
+  buildServerReferencePromptGuide,
+  matchReferenceCatalogItem,
+  normalizeApprovedUnit,
+} from './src/data/referenceCatalog.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15,8 +21,27 @@ const MAX_PAYLOAD_BYTES = 12 * 1024 * 1024;
 const PRIMARY_TAKEOFF_MODEL = 'gemini-3.5-flash-lite';
 let activeTakeoffModel = PRIMARY_TAKEOFF_MODEL;
 
-function getAiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+function hasServerEnvApiKey(): boolean {
+  return Boolean(
+    process.env.GEMINI_API_KEY?.trim() || process.env.API_KEY?.trim()
+  );
+}
+
+function resolveGeminiApiKey(req: express.Request): string | null {
+  const envGemini = process.env.GEMINI_API_KEY?.trim();
+  if (envGemini) return envGemini;
+
+  const envApiKey = process.env.API_KEY?.trim();
+  if (envApiKey) return envApiKey;
+
+  const headerKey = req.get('x-gemini-api-key')?.trim();
+  if (headerKey) return headerKey;
+
+  return null;
+}
+
+function getAiClient(req: express.Request): GoogleGenAI | null {
+  const apiKey = resolveGeminiApiKey(req);
   if (!apiKey) return null;
   return new GoogleGenAI({
     apiKey,
@@ -30,48 +55,55 @@ function getAiClient(): GoogleGenAI | null {
 const BOQ_ARRAY_SCHEMA = {
   type: 'array',
   description:
-    'JSON array of engineering BOQ items extracted from this single PDF drawing page.',
+    'JSON array of engineering BOQ items extracted from this single PDF drawing page strictly classified into standard sections 01 to 16.',
   items: {
     type: 'object',
     properties: {
       code: {
         type: 'string',
-        description: 'Short BOQ code such as "03.01" or "16.02".',
+        description: 'Short BOQ serial code such as "04.01", "07.1.01", or "16.02".',
       },
       categoryId: {
         type: 'string',
         description:
-          'Two-digit category ID strictly from "01" to "16".',
+          'Two-digit standard section ID strictly from "01" to "16". Never invent new sections.',
+      },
+      subCategory: {
+        type: 'string',
+        description:
+          'For section "07" only, one of "7.1" (Walls Works), "7.2" (Flooring Works), or "7.3" (False Ceiling & Gypsum Works). Empty otherwise.',
       },
       nameAr: {
         type: 'string',
-        description: 'Arabic BOQ line item name.',
+        description: 'Arabic engineering description (الوصف عربي) without company names.',
       },
       nameEn: {
         type: 'string',
-        description: 'English BOQ line item name.',
+        description: 'English engineering description (DESCRIPTION English) without company names.',
       },
       unit: {
         type: 'string',
-        description: 'Measurement unit (e.g., m³, m², m.l, No., LS, Ton, Set).',
+        enum: [...APPROVED_BOQ_UNITS],
+        description:
+          'Approved measurement unit ONLY: LS, Item, m3, m2, LM, R.M., or No.',
       },
       quantity: {
         type: 'number',
-        description: 'Extracted numeric quantity (0 if not quantifiable).',
+        description: 'Extracted numeric quantity (0 if dimensions are missing on the sheet).',
       },
       psPcRate: {
         type: 'number',
-        description: 'PS/PC reference supply rate in AED if mentioned, else 0.',
+        description: 'Reference P.S / P.C supply rate in AED if applicable, else 0.',
       },
       unitPrice: {
         type: 'number',
         description:
-          'UAE market unit rate in AED if stated or estimated (0 if by_owner).',
+          'Reference or estimated unit rate in AED (strictly 0 if by_owner).',
       },
       status: {
         type: 'string',
         description:
-          'One of: "needs_audit", "estimated", "by_owner", "priced".',
+          'One of: "priced" (matched reference rate with clear qty), "estimated" (indicative measurement), "needs_audit" (missing dimensions on sheet), or "by_owner" (على المالك).',
       },
       pageNumber: {
         type: 'integer',
@@ -92,31 +124,44 @@ const BOQ_ARRAY_SCHEMA = {
   },
 };
 
-const SYSTEM_INSTRUCTION = `You are a Senior UAE/GCC Quantity Surveyor for "منصة الميزان | AL MEEZAN".
-Analyze the single engineering drawing/BOQ page provided and return ONLY a strict JSON array of BOQ items.
+const REFERENCE_PROMPT_GUIDE = buildServerReferencePromptGuide();
 
-CATEGORIES ("01" to "16"):
-"01" Preliminaries | "02" Earthworks | "03" Concrete & Steel | "04" Masonry | "05" Waterproofing | "06" Plaster & Gypsum | "07" Flooring & Marble | "08" Doors, Windows & Aluminum | "09" Joinery & Kitchens | "10" Painting & Finishes | "11" Plumbing & Manholes | "12" Electrical & Low Current | "13" HVAC | "14" Elevators | "15" Hardscape & Pools | "16" External Works, Boundary Wall & HASANTAK Fire Alarm.
+const SYSTEM_INSTRUCTION = `You are a Senior UAE/GCC Quantity Surveyor.
+Analyze the single engineering drawing/BOQ page provided and return ONLY a strict JSON array of BOQ items.
+NEVER include or invent any company name, letterhead, logo text, or contact details in any field.
+
+STANDARD 16 SECTIONS & REFERENCE RATES (AED):
+${REFERENCE_PROMPT_GUIDE}
 
 RULES:
-- Return ONLY a JSON array matching the schema—no markdown fences, no commentary, no wrapper object.
+- Classify every extracted item strictly into one of the 16 sections ("01" to "16"). Never invent random or extra categories.
+- For section "07" (Finishing Works), set subCategory to "7.1" (Walls Works), "7.2" (Flooring Works), or "7.3" (False Ceiling & Gypsum Works).
+- Use ONLY the approved units: LS, Item, m3, m2, LM, R.M., No.
+- Apply the matching reference unit rate (AED) and P.S/P.C rate (psPcRate) from the list above whenever the item matches.
+- If an item is marked "by owner" / "على المالك" in the reference list or drawing, set status="by_owner" and unitPrice=0 (keep psPcRate if specified, e.g. Interlock P.S 25, Kerbstone P.S 18).
+- Status rules:
+  * "by_owner": item is by owner (rate = 0).
+  * "needs_audit": dimensions/details on the drawing are missing or unclear (or quantity = 0).
+  * "estimated": quantity is measured indicatively from the drawing without full schedule breakdown.
+  * "priced": clear dimensions/count matched with reference rate.
 - Set pageNumber on every item to the exact source page number specified in the prompt.
-- Set status to one of: "needs_audit", "estimated", "by_owner", "priced".
-- If an item is marked "By Owner" / "على المالك", set status="by_owner" and unitPrice=0.
-- If no measurable BOQ items exist on this page (e.g., cover/index sheet), return [].`;
+- Return ONLY a JSON array matching the schema—no markdown fences, no commentary, no wrapper object. If no measurable items exist on this page (e.g., cover sheet), return [].`;
 
 const DISCIPLINE_GUIDANCE: Record<string, string> = {
-  general: 'Combined / Multi-discipline engineering sheet',
+  general: 'Combined / Multi-discipline engineering sheet (all 16 sections)',
   architectural:
-    'Architectural (focus on categories 04, 05, 06, 07, 08, 09, 10, 15, 16)',
-  structural: 'Structural (focus on categories 02, 03, tie-beams, columns, slabs, steel)',
-  plumbing: 'Plumbing & Drainage (focus on category 11 pipes, pumps, tanks, manholes)',
+    'Architectural (focus on sections 06 Block, 07 Finishing [7.1/7.2/7.3], 08 Waterproofing, 09 Aluminum, 10 Doors & Wood, 16 External)',
+  structural:
+    'Structural (focus on sections 02 Earth Works, 03 Shoring/Dewatering, 04 RCC Substructure, 05 RCC Superstructure)',
+  plumbing:
+    'Plumbing, Sanitary & Gas (focus on sections 13 Plumbing & Sanitary, 14 Gas Works)',
   electrical:
-    'Electrical & Low Current (focus on category 12 panels, cables, lighting, earthing)',
-  hvac: 'HVAC & Mechanical Ventilation (focus on category 13 chillers, VRF, ducts, diffusers)',
+    'Electrical & Etisalat (focus on sections 11 Electrical Works, 12 Etisalat / Telecom Works)',
+  hvac: 'Air Conditioning Works (focus on section 15 AC Equipment & AC Civil Works)',
   civil_defense:
-    'Civil Defense & HASANTAK (focus on category 16 fire alarm, HASANTAK, pumps, sprinklers)',
-  external: 'External Works & Landscaping (focus on categories 15, 16 boundary wall, gates, paving)',
+    'Civil Defense / Fire & HASANTAK (focus on section 16 Smoke Detector HASANTAK & External Works)',
+  external:
+    'External Works & Boundary Wall (focus on section 16 Interlock, Kerbstone, Boundary Wall, Gates, Spiral Staircase)',
 };
 
 function stripMarkdownFences(raw: string): string {
@@ -266,33 +311,74 @@ function safeParseBoqItems(
       const nameEn = String(entry.nameEn ?? entry.name ?? nameAr).trim();
       const rawCat = String(entry.categoryId ?? '').trim().padStart(2, '0');
       const catNum = Number(rawCat);
-      const categoryId =
+      const parsedCatId =
         Number.isInteger(catNum) && catNum >= 1 && catNum <= 16
           ? String(catNum).padStart(2, '0')
           : undefined;
 
+      const refMatch = matchReferenceCatalogItem(nameEn, nameAr, parsedCatId);
+      const categoryId = refMatch?.categoryId ?? parsedCatId;
+      const rawSubCat = String(entry.subCategory ?? '').trim();
+      const subCategory =
+        categoryId === '07'
+          ? rawSubCat === '7.1' || rawSubCat === '7.2' || rawSubCat === '7.3'
+            ? rawSubCat
+            : refMatch?.subCategory
+          : undefined;
+
+      const quantity = Math.max(0, Number(entry.quantity) || 0);
       const rawPrice = Math.max(0, Number(entry.unitPrice) || 0);
-      const { auditStatus, responsibility } = normalizeAuditStatus(
+      const rawPsPc = Number(entry.psPcRate);
+
+      let { auditStatus, responsibility } = normalizeAuditStatus(
         entry.status ?? entry.auditStatus ?? entry.responsibility,
         rawPrice
       );
-      const psPcVal = Number(entry.psPcRate);
-      const quantity = Math.max(0, Number(entry.quantity) || 0);
+      let finalRate = responsibility === 'by_owner' ? 0 : rawPrice;
+      let finalPsPc: number | null =
+        Number.isFinite(rawPsPc) && rawPsPc > 0 ? rawPsPc : null;
+      let finalUnit = normalizeApprovedUnit(entry.unit);
+
+      if (refMatch) {
+        finalUnit = refMatch.unit;
+        if (refMatch.psRate !== null) {
+          finalPsPc = refMatch.psRate;
+        }
+        if (refMatch.byOwner) {
+          responsibility = 'by_owner';
+          auditStatus = 'by_owner';
+          finalRate = 0;
+        } else if (responsibility !== 'by_owner') {
+          finalRate = refMatch.rate;
+          if (quantity === 0) {
+            auditStatus = 'needs_audit';
+          } else if (auditStatus !== 'needs_audit' && auditStatus !== 'estimated') {
+            auditStatus = 'priced';
+          }
+        }
+      } else if (responsibility !== 'by_owner' && quantity === 0) {
+        auditStatus = 'needs_audit';
+      }
+
       const pageNumber = Math.max(
         1,
         Math.round(Number(entry.pageNumber) || fallbackPageNumber)
       );
 
       return {
-        code: String(entry.code ?? '').trim() || `${categoryId ?? '04'}.${String(idx + 1).padStart(2, '0')}`,
+        code:
+          String(entry.code ?? '').trim() ||
+          `${subCategory ?? categoryId ?? '06'}.${String(idx + 1).padStart(2, '0')}`,
+        canonicalKey: refMatch?.key,
         categoryId,
+        subCategory,
         discipline: fallbackDiscipline,
-        nameAr: nameAr || nameEn || `بند هندسي #${idx + 1}`,
-        nameEn: nameEn || nameAr || `Engineering Item #${idx + 1}`,
-        unit: String(entry.unit ?? 'LS').trim() || 'LS',
+        nameAr: nameAr || refMatch?.nameAr || nameEn || `بند هندسي #${idx + 1}`,
+        nameEn: nameEn || refMatch?.nameEn || nameAr || `Engineering Item #${idx + 1}`,
+        unit: finalUnit,
         quantity,
-        psPcRate: Number.isFinite(psPcVal) && psPcVal > 0 ? psPcVal : null,
-        unitPrice: responsibility === 'by_owner' ? 0 : rawPrice,
+        psPcRate: finalPsPc,
+        unitPrice: finalRate,
         responsibility,
         auditStatus,
         pageNumber,
@@ -303,13 +389,32 @@ function safeParseBoqItems(
   return { items: normalized, recoveredPartial };
 }
 
-function classifyGeminiError(error: unknown): { status: number; message: string } {
+function classifyGeminiError(error: unknown): {
+  status: number;
+  code?: string;
+  message: string;
+} {
   const errObj = error as { status?: number; code?: number; message?: string };
   const rawMsg =
     error instanceof Error ? error.message : String(error ?? '');
   const lower = rawMsg.toLowerCase();
   const numericStatus = Number(errObj?.status || errObj?.code);
 
+  if (
+    numericStatus === 401 ||
+    numericStatus === 403 ||
+    lower.includes('api key not valid') ||
+    lower.includes('api_key_invalid') ||
+    lower.includes('unauthenticated') ||
+    lower.includes('invalid api key')
+  ) {
+    return {
+      status: 401,
+      code: 'MISSING_API_KEY',
+      message:
+        'مفتاح Gemini API غير صالح أو مفقود. تم إيقاف التحليل فوراً؛ يرجى التحقق من المفتاح أو إدخال مفتاح مؤقت.',
+    };
+  }
   if (rawMsg === 'JSON_PARSE_FAILED') {
     return {
       status: 502,
@@ -485,16 +590,21 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '16mb' }));
 
+  app.get('/api/takeoff/key-status', (_req, res) => {
+    res.json({ serverKeyConfigured: hasServerEnvApiKey() });
+  });
+
   app.post('/api/takeoff/analyze-pdf', async (req, res) => {
     req.setTimeout(MAX_REQUEST_TIMEOUT_MS);
     res.setTimeout(MAX_REQUEST_TIMEOUT_MS);
 
     try {
-      const ai = getAiClient();
+      const ai = getAiClient(req);
       if (!ai) {
-        return res.status(500).json({
+        return res.status(401).json({
+          code: 'MISSING_API_KEY',
           error:
-            'مفتاح Gemini API (GEMINI_API_KEY) غير مهيأ على الخادم. يرجى إضافته في إعدادات البيئة (Secrets).',
+            'مفتاح Gemini API غير مهيأ على الخادم (GEMINI_API_KEY / API_KEY) ولم يُمرر مفتاح مؤقت. يرجى إدخال مفتاح مؤقت للجلسة أو ضبط متغير البيئة.',
         });
       }
 
@@ -660,7 +770,9 @@ ${existingContext}`;
     } catch (error) {
       console.error('PDF Takeoff API Error:', error);
       const mapped = classifyGeminiError(error);
-      return res.status(mapped.status).json({ error: mapped.message });
+      return res
+        .status(mapped.status)
+        .json({ error: mapped.message, ...(mapped.code ? { code: mapped.code } : {}) });
     }
   });
 

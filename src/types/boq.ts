@@ -1,3 +1,15 @@
+import {
+  FINISHING_SUBSECTIONS,
+  STANDARD_BOQ_CATEGORIES,
+  matchReferenceCatalogItem,
+  normalizeApprovedUnit,
+  type ApprovedBoqUnit,
+  type FinishingSubSectionId,
+} from '../data/referenceCatalog';
+
+export { FINISHING_SUBSECTIONS };
+export type { ApprovedBoqUnit, FinishingSubSectionId };
+
 export type EngineeringDiscipline =
   | 'general'
   | 'architectural'
@@ -18,6 +30,12 @@ export type PricingResponsibility = 'priced' | 'by_owner';
 
 export type ProjectTypology = 'villa' | 'warehouse' | 'boundary_only';
 export type TypologySelection = 'auto' | ProjectTypology;
+
+export interface ProjectMetadata {
+  clientName: string;
+  consultantName: string;
+  projectDescription: string;
+}
 
 export interface BoqCategoryMeta {
   id: string;
@@ -41,6 +59,7 @@ export interface BoqItem {
   code: string;
   canonicalKey: string;
   categoryId: string;
+  subCategory?: FinishingSubSectionId;
   discipline: EngineeringDiscipline;
   nameAr: string;
   nameEn: string;
@@ -62,6 +81,7 @@ export interface ExtractedPdfItemPayload {
   code?: string;
   canonicalKey?: string;
   categoryId?: string;
+  subCategory?: string;
   discipline?: EngineeringDiscipline;
   nameAr: string;
   nameEn: string;
@@ -104,10 +124,17 @@ export interface FailedPdfPage {
 
 export type QueuedPdfStatus = 'queued' | 'processing' | 'paused' | 'completed';
 
+export type PdfCompressionMode = 'Vector' | 'Scanned' | 'Original';
+
 export interface QueuedPdfFile {
   id: string;
   fileName: string;
   sizeBytes: number;
+  originalSizeBytes?: number;
+  compressedSizeBytes?: number;
+  compressionMode?: PdfCompressionMode;
+  compressionSavedPercent?: number;
+  keptOriginal?: boolean;
   totalPages: number;
   completedPages: number;
   discipline: EngineeringDiscipline;
@@ -129,120 +156,7 @@ export interface PdfProgressState {
   } | null;
 }
 
-export const BOQ_CATEGORIES: BoqCategoryMeta[] = [
-  {
-    id: '01',
-    code: '01',
-    nameAr: 'الأعمال التمهيدية وتجهيز الموقع',
-    nameEn: 'Preliminaries & Site Preparation',
-    defaultDiscipline: 'general',
-  },
-  {
-    id: '02',
-    code: '02',
-    nameAr: 'أعمال الحفر والردم والأساسات الترابية',
-    nameEn: 'Earthworks, Excavation & Backfilling',
-    defaultDiscipline: 'structural',
-  },
-  {
-    id: '03',
-    code: '03',
-    nameAr: 'أعمال الخرسانة العادية والمسلحة والحديد',
-    nameEn: 'Plain & Reinforced Concrete & Steel',
-    defaultDiscipline: 'structural',
-  },
-  {
-    id: '04',
-    code: '04',
-    nameAr: 'أعمال المباني والطابوق والبلوك',
-    nameEn: 'Masonry & Blockwork',
-    defaultDiscipline: 'architectural',
-  },
-  {
-    id: '05',
-    code: '05',
-    nameAr: 'أعمال العزل المائي والحراري',
-    nameEn: 'Waterproofing & Thermal Insulation',
-    defaultDiscipline: 'architectural',
-  },
-  {
-    id: '06',
-    code: '06',
-    nameAr: 'أعمال اللياسة والبياض والأسقف الجبسية',
-    nameEn: 'Plastering, Rendering & Gypsum Ceilings',
-    defaultDiscipline: 'architectural',
-  },
-  {
-    id: '07',
-    code: '07',
-    nameAr: 'أعمال الأرضيات والرخام والسيراميك',
-    nameEn: 'Flooring, Marble & Ceramic Tiling',
-    defaultDiscipline: 'architectural',
-  },
-  {
-    id: '08',
-    code: '08',
-    nameAr: 'أعمال الأبواب والشبابيك والألمنيوم والزجاج',
-    nameEn: 'Doors, Windows, Aluminum & Glazing',
-    defaultDiscipline: 'architectural',
-  },
-  {
-    id: '09',
-    code: '09',
-    nameAr: 'أعمال النجارة والمطابخ والخزائن الخشبية',
-    nameEn: 'Joinery, Kitchens & Cabinetry',
-    defaultDiscipline: 'architectural',
-  },
-  {
-    id: '10',
-    code: '10',
-    nameAr: 'أعمال الدهانات والتشطيبات والواجهات',
-    nameEn: 'Painting, Cladding & Final Finishes',
-    defaultDiscipline: 'architectural',
-  },
-  {
-    id: '11',
-    code: '11',
-    nameAr: 'الأعمال الصحية والتغذية والصرف والمناهيل',
-    nameEn: 'Plumbing, Water Supply, Drainage & Manholes',
-    defaultDiscipline: 'plumbing',
-  },
-  {
-    id: '12',
-    code: '12',
-    nameAr: 'الأعمال الكهربائية والإنارة والتيار الخفيف',
-    nameEn: 'Electrical, Lighting & Low Current',
-    defaultDiscipline: 'electrical',
-  },
-  {
-    id: '13',
-    code: '13',
-    nameAr: 'أعمال التكييف والتهوية الميكانيكية (HVAC)',
-    nameEn: 'HVAC & Mechanical Ventilation',
-    defaultDiscipline: 'hvac',
-  },
-  {
-    id: '14',
-    code: '14',
-    nameAr: 'أعمال المصاعد والنقل الرأسي',
-    nameEn: 'Elevators & Vertical Transportation',
-    defaultDiscipline: 'general',
-  },
-  {
-    id: '15',
-    code: '15',
-    nameAr: 'أعمال تنسيق الموقع والمسابح واللاندسكيب',
-    nameEn: 'Hardscape, Swimming Pools & Landscaping',
-    defaultDiscipline: 'external',
-  },
-  {
-    id: '16',
-    code: '16',
-    nameAr: 'الأعمال الخارجية والسور وكواشف حصنتك (HASANTAK)',
-    nameEn: 'External Works, Boundary Wall & HASANTAK Fire Alarm',
-    defaultDiscipline: 'civil_defense',
-  },
-];
+export const BOQ_CATEGORIES: BoqCategoryMeta[] = STANDARD_BOQ_CATEGORIES;
 
 export const DISCIPLINE_LABELS: Record<
   EngineeringDiscipline,
@@ -271,46 +185,115 @@ export function resolveCategoryId(
     return normalized;
   }
 
+  const refMatch = matchReferenceCatalogItem(nameEn, nameAr);
+  if (refMatch) {
+    return refMatch.categoryId;
+  }
+
   const text = `${nameAr} ${nameEn}`.toLowerCase();
   if (
     text.includes('حصنتك') ||
     text.includes('hasantak') ||
-    text.includes('السور') ||
+    text.includes('سور') ||
     text.includes('boundary wall') ||
-    text.includes('fence') ||
-    text.includes('fire alarm') ||
-    text.includes('دفاع مدني') ||
-    discipline === 'civil_defense'
+    text.includes('compound') ||
+    text.includes('interlock') ||
+    text.includes('kerbstone') ||
+    text.includes('gate') ||
+    text.includes('spiral staircase') ||
+    text.includes('vertical ladder') ||
+    discipline === 'civil_defense' ||
+    discipline === 'external'
   ) {
     return '16';
   }
-  if (discipline === 'hvac' || text.includes('تكييف') || text.includes('hvac')) {
-    return '13';
+  if (discipline === 'hvac' || text.includes('تكييف') || text.includes('air conditioning') || text.includes('hvac')) {
+    return '15';
   }
-  if (
-    discipline === 'electrical' ||
-    text.includes('كهرب') ||
-    text.includes('إنارة') ||
-    text.includes('lighting')
-  ) {
-    return '12';
+  if (text.includes('gas') || text.includes('غاز')) {
+    return '14';
   }
   if (
     discipline === 'plumbing' ||
     text.includes('صحي') ||
     text.includes('منهول') ||
     text.includes('manhole') ||
-    text.includes('صرف')
+    text.includes('صرف') ||
+    text.includes('septic') ||
+    text.includes('grundfos') ||
+    text.includes('plumbing')
+  ) {
+    return '13';
+  }
+  if (text.includes('etisalat') || text.includes('telecom') || text.includes('اتصالات')) {
+    return '12';
+  }
+  if (
+    discipline === 'electrical' ||
+    text.includes('كهرب') ||
+    text.includes('إنارة') ||
+    text.includes('etihadwe') ||
+    text.includes('lighting') ||
+    text.includes('electrical')
   ) {
     return '11';
   }
-  if (discipline === 'structural' || text.includes('خرسانة') || text.includes('concrete')) {
+  if (
+    text.includes('kitchen') ||
+    text.includes('cabinet') ||
+    text.includes('dressing') ||
+    text.includes('entrance door') ||
+    text.includes('bedroom') ||
+    text.includes('majlis') ||
+    text.includes('خزائن') ||
+    text.includes('أبواب')
+  ) {
+    return '10';
+  }
+  if (text.includes('aluminum') || text.includes('ألمنيوم') || text.includes('handrail') || text.includes('درابزين')) {
+    return '09';
+  }
+  if (text.includes('waterproof') || text.includes('combo roof') || text.includes('عزل')) {
+    return '08';
+  }
+  if (
+    text.includes('plaster') ||
+    text.includes('paint') ||
+    text.includes('marble') ||
+    text.includes('ceramic') ||
+    text.includes('porcelain') ||
+    text.includes('gypsum') ||
+    text.includes('false ceiling') ||
+    text.includes('لياسة') ||
+    text.includes('دهان') ||
+    text.includes('سيراميك') ||
+    text.includes('رخام') ||
+    text.includes('جبس')
+  ) {
+    return '07';
+  }
+  if (text.includes('block') || text.includes('lintel') || text.includes('طابوق') || text.includes('عتب')) {
+    return '06';
+  }
+  if (text.includes('shoring') || text.includes('dewatering') || text.includes('تدعيم') || text.includes('نزح')) {
     return '03';
   }
-  if (discipline === 'external') {
-    return '15';
+  if (text.includes('excavation') || text.includes('refill') || text.includes('road base') || text.includes('حفر') || text.includes('ردم')) {
+    return '02';
   }
-  return '04';
+  if (
+    discipline === 'structural' ||
+    text.includes('footing') ||
+    text.includes('tie beam') ||
+    text.includes('neck column') ||
+    text.includes('substructure')
+  ) {
+    return '04';
+  }
+  if (text.includes('column') || text.includes('beam') || text.includes('slab') || text.includes('parapet') || text.includes('خرسانة')) {
+    return '05';
+  }
+  return '06';
 }
 
 export function normalizeCanonicalKey(
@@ -371,20 +354,36 @@ export function mergeExtractedBoqItems(
 
   for (const raw of incoming) {
     const discipline = raw.discipline || fallbackDiscipline;
-    const categoryId = resolveCategoryId(
+    const initialCategoryId = resolveCategoryId(
       raw.categoryId,
       discipline,
       raw.nameAr,
       raw.nameEn
     );
+    const refMatch = matchReferenceCatalogItem(
+      raw.nameEn,
+      raw.nameAr,
+      initialCategoryId
+    );
+    const categoryId = refMatch?.categoryId ?? initialCategoryId;
+    const subCategory: FinishingSubSectionId | undefined =
+      categoryId === '07'
+        ? raw.subCategory === '7.1' ||
+          raw.subCategory === '7.2' ||
+          raw.subCategory === '7.3'
+          ? raw.subCategory
+          : refMatch?.subCategory
+        : undefined;
+
     const canonicalKey = normalizeCanonicalKey(
-      raw.canonicalKey,
+      raw.canonicalKey || refMatch?.key,
       raw.nameAr,
       raw.nameEn,
       categoryId
     );
     const pageNumber = Math.max(1, Math.round(Number(raw.pageNumber) || 1));
     const quantity = Math.max(0, Number(raw.quantity) || 0);
+    const normalizedUnit = refMatch?.unit ?? normalizeApprovedUnit(raw.unit);
 
     // Check if an existing item matches this canonicalKey or highly similar name in same category
     const matchIndex = next.findIndex(
@@ -406,10 +405,10 @@ export function mergeExtractedBoqItems(
       if (!alreadyRecorded) {
         const conflictNoteAr =
           raw.overlapNoteAr ||
-          `تعارض رصد مشترك: ظهر البند أيضاً في ${fileName} (صفحة ${pageNumber}) بكمية ${quantity} ${raw.unit}. تم منع التكرار في الحساب.`;
+          `تعارض رصد مشترك: ظهر البند أيضاً في ${fileName} (صفحة ${pageNumber}) بكمية ${quantity} ${normalizedUnit}. تم منع التكرار في الحساب.`;
         const conflictNoteEn =
           raw.overlapNoteEn ||
-          `Shared item overlap: also detected in ${fileName} (Page ${pageNumber}) with qty ${quantity} ${raw.unit}. Duplicate prevented.`;
+          `Shared item overlap: also detected in ${fileName} (Page ${pageNumber}) with qty ${quantity} ${normalizedUnit}. Duplicate prevented.`;
 
         target.conflicts.push({
           fileName,
@@ -425,10 +424,12 @@ export function mergeExtractedBoqItems(
       continue;
     }
 
-    const responsibility: PricingResponsibility =
-      raw.responsibility === 'by_owner' ? 'by_owner' : 'priced';
-    const rawRate = Math.max(0, Number(raw.unitPrice) || 0);
-    const psPcRate =
+    let responsibility: PricingResponsibility =
+      raw.responsibility === 'by_owner' || refMatch?.byOwner
+        ? 'by_owner'
+        : 'priced';
+    let rawRate = Math.max(0, Number(raw.unitPrice) || 0);
+    let psPcRate =
       raw.psPcRate !== undefined &&
       raw.psPcRate !== null &&
       Number.isFinite(Number(raw.psPcRate)) &&
@@ -436,27 +437,48 @@ export function mergeExtractedBoqItems(
         ? Number(raw.psPcRate)
         : null;
 
+    if (refMatch) {
+      if (refMatch.psRate !== null) {
+        psPcRate = refMatch.psRate;
+      }
+      if (refMatch.byOwner) {
+        responsibility = 'by_owner';
+        rawRate = 0;
+      } else if (responsibility !== 'by_owner') {
+        rawRate = refMatch.rate;
+      }
+    }
+
     const categoryItemsCount =
       next.filter((i) => i.categoryId === categoryId).length + 1;
     const code =
       raw.code && raw.code.trim().length > 0
         ? raw.code.trim()
-        : `${categoryId}.${String(categoryItemsCount).padStart(2, '0')}`;
+        : `${subCategory ?? categoryId}.${String(categoryItemsCount).padStart(2, '0')}`;
 
-    const auditStatus: BoqAuditStatus =
-      responsibility === 'by_owner'
-        ? 'by_owner'
-        : raw.auditStatus || (rawRate > 0 ? 'estimated' : 'needs_audit');
+    let auditStatus: BoqAuditStatus;
+    if (responsibility === 'by_owner') {
+      auditStatus = 'by_owner';
+    } else if (quantity === 0 || raw.auditStatus === 'needs_audit') {
+      auditStatus = 'needs_audit';
+    } else if (raw.auditStatus === 'estimated') {
+      auditStatus = 'estimated';
+    } else if (refMatch) {
+      auditStatus = 'priced';
+    } else {
+      auditStatus = raw.auditStatus || (rawRate > 0 ? 'estimated' : 'needs_audit');
+    }
 
     next.push({
       id: `boq_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
       code,
       canonicalKey,
       categoryId,
+      subCategory,
       discipline,
-      nameAr: raw.nameAr.trim(),
-      nameEn: raw.nameEn.trim() || raw.nameAr.trim(),
-      unit: raw.unit.trim() || 'LS',
+      nameAr: raw.nameAr.trim() || refMatch?.nameAr || raw.nameEn.trim(),
+      nameEn: raw.nameEn.trim() || refMatch?.nameEn || raw.nameAr.trim(),
+      unit: normalizedUnit,
       quantity,
       psPcRate,
       unitPrice: responsibility === 'by_owner' ? 0 : rawRate,
@@ -504,7 +526,7 @@ export function inferProjectTypology(
 
   if (hasWarehouseSignals) return 'warehouse';
 
-  const coreBuildingCats = new Set(['04', '06', '07', '09', '13', '14']);
+  const coreBuildingCats = new Set(['05', '06', '07', '09', '10', '15']);
   const hasCoreBuildingItems = active.some((i) =>
     coreBuildingCats.has(i.categoryId)
   );

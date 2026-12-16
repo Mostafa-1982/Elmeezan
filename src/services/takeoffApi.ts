@@ -33,6 +33,39 @@ export interface AnalyzePageParams {
 const RETRY_DELAYS_MS = [2000, 4000, 8000];
 const TRANSIENT_HTTP_CODES = new Set([429, 500, 502, 503, 504]);
 const CLIENT_REQUEST_TIMEOUT_MS = 240_000;
+const SESSION_KEY_STORAGE = 'almeezan_session_gemini_key';
+
+export function getSessionGeminiKey(): string {
+  try {
+    return sessionStorage.getItem(SESSION_KEY_STORAGE)?.trim() || '';
+  } catch {
+    return '';
+  }
+}
+
+export function setSessionGeminiKey(rawKey: string): void {
+  try {
+    const trimmed = rawKey.trim();
+    if (trimmed) {
+      sessionStorage.setItem(SESSION_KEY_STORAGE, trimmed);
+    } else {
+      sessionStorage.removeItem(SESSION_KEY_STORAGE);
+    }
+  } catch {
+    // ignore sessionStorage restriction
+  }
+}
+
+export async function fetchServerKeyStatus(): Promise<boolean> {
+  try {
+    const res = await fetch('/api/takeoff/key-status', { method: 'GET' });
+    if (!res.ok) return true;
+    const data = (await res.json()) as { serverKeyConfigured?: boolean };
+    return Boolean(data.serverKeyConfigured);
+  } catch {
+    return true;
+  }
+}
 
 export class TakeoffRequestError extends Error {
   status?: number;
@@ -40,6 +73,13 @@ export class TakeoffRequestError extends Error {
     super(message);
     this.name = 'TakeoffRequestError';
     this.status = status;
+  }
+}
+
+export class MissingGeminiKeyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MissingGeminiKeyError';
   }
 }
 
@@ -120,9 +160,17 @@ async function postSinglePageOnce(params: {
   );
 
   try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    const sessionKey = getSessionGeminiKey();
+    if (sessionKey) {
+      headers['x-gemini-api-key'] = sessionKey;
+    }
+
     const response = await fetch('/api/takeoff/analyze-pdf', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       signal: controller.signal,
       body: JSON.stringify({
         fileName: params.fileName,
@@ -139,6 +187,16 @@ async function postSinglePageOnce(params: {
     if (!response.ok) {
       const serverMsg =
         typeof payload?.error === 'string' ? payload.error : undefined;
+      if (
+        payload?.code === 'MISSING_API_KEY' ||
+        response.status === 401 ||
+        response.status === 403
+      ) {
+        throw new MissingGeminiKeyError(
+          serverMsg ||
+            'مفتاح Gemini API غير مهيأ على الخادم أو غير صالح. يرجى إدخال مفتاح مؤقت للجلسة الحالية.'
+        );
+      }
       throw new TakeoffRequestError(
         formatHttpErrorMessage(response.status, serverMsg),
         response.status
@@ -155,7 +213,11 @@ async function postSinglePageOnce(params: {
     if (params.signal?.aborted) {
       throw new TakeoffPausedError();
     }
-    if (err instanceof TakeoffPausedError || err instanceof TakeoffRequestError) {
+    if (
+      err instanceof TakeoffPausedError ||
+      err instanceof TakeoffRequestError ||
+      err instanceof MissingGeminiKeyError
+    ) {
       throw err;
     }
     if (err instanceof DOMException && err.name === 'AbortError') {
@@ -223,6 +285,9 @@ export async function analyzeSinglePageWithRetry(
     } catch (err) {
       if (err instanceof TakeoffPausedError || params.signal?.aborted) {
         throw new TakeoffPausedError();
+      }
+      if (err instanceof MissingGeminiKeyError) {
+        throw err;
       }
 
       const reqErr =

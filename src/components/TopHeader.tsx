@@ -6,6 +6,7 @@ import {
   Globe,
   Loader2,
   Moon,
+  Printer,
   Sun,
 } from 'lucide-react';
 import type {
@@ -26,6 +27,7 @@ interface TopHeaderProps {
   onChangeMode: (mode: WorkspaceMode) => void;
   onExportExcel: () => void;
   onExportPdf: () => void;
+  onPrintBoq: () => void;
   onToggleTheme: () => void;
   onToggleLang: () => void;
 }
@@ -40,6 +42,7 @@ export function TopHeader({
   onChangeMode,
   onExportExcel,
   onExportPdf,
+  onPrintBoq,
   onToggleTheme,
   onToggleLang,
 }: TopHeaderProps) {
@@ -141,6 +144,16 @@ export function TopHeader({
             <FileDown className="w-3.5 h-3.5 shrink-0" />
           )}
           <span>{isExportingPdf ? t.exports.exportingPdf : t.exports.exportPdf}</span>
+        </button>
+
+        <button
+          type="button"
+          disabled={!hasItems}
+          onClick={onPrintBoq}
+          className="inline-flex items-center gap-1.5 px-3 h-9 rounded-lg border border-[#38BDF8]/50 bg-[#38BDF8]/10 text-[#0284C7] dark:text-[#38BDF8] hover:bg-[#38BDF8]/20 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          <Printer className="w-3.5 h-3.5 shrink-0" />
+          <span>{t.exports.printBoq}</span>
         </button>
 
         <div className="h-5 w-px bg-slate-200 dark:bg-slate-700 mx-0.5 hidden sm:block" />

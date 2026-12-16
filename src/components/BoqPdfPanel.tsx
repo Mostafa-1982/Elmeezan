@@ -13,13 +13,18 @@ import {
   CheckCircle2,
   ChevronsDownUp,
   ChevronsUpDown,
+  Download,
   FileText,
   FileUp,
+  FolderDown,
+  KeyRound,
   Loader2,
   Pause,
   Play,
+  Printer,
   RefreshCw,
   Search,
+  Sparkles,
   Trash2,
   Upload,
   X,
@@ -30,13 +35,26 @@ import {
   saveQueuedPdfBytes,
 } from '../services/pdfQueueStorage';
 import {
+  compressPdfSmart,
+  formatFileSizeLabel,
   loadPdfHandleFromBytes,
   prepareSinglePagePayload,
   validateAndLoadPdf,
   type ValidatedPdfHandle,
 } from '../services/pdfSplitter';
 import {
+  buildBoqFileName,
+  downloadSingleCompressedPdf,
+  exportBoqToExcel,
+  saveBoqToClientDirectory,
+  saveCompressedPdfsToDirectoryOrZip,
+} from '../services/reportExport';
+import {
   analyzeSinglePageWithRetry,
+  fetchServerKeyStatus,
+  getSessionGeminiKey,
+  MissingGeminiKeyError,
+  setSessionGeminiKey,
   TakeoffPausedError,
 } from '../services/takeoffApi';
 import {
@@ -48,6 +66,7 @@ import {
   type FailedPdfPage,
   type PdfProgressState,
   type ProcessedPdfFile,
+  type ProjectMetadata,
   type QueuedPdfFile,
 } from '../types/boq';
 import { BoqCategoryAccordion, formatAed } from './BoqCategoryAccordion';
@@ -74,6 +93,8 @@ interface BoqPdfPanelProps {
   expandedCategories: Record<string, boolean>;
   selectedItemId?: string | null;
   focusRequestKey?: number;
+  projectMetadata: ProjectMetadata;
+  onChangeProjectMetadata: (next: ProjectMetadata) => void;
   onToggleCategory: (categoryId: string) => void;
   onExpandAll: (expand: boolean) => void;
   onSelectItem: (itemId: string) => void;
@@ -142,6 +163,8 @@ export function BoqPdfPanel({
   expandedCategories,
   selectedItemId = null,
   focusRequestKey = 0,
+  projectMetadata,
+  onChangeProjectMetadata,
   onToggleCategory,
   onExpandAll,
   onSelectItem,
@@ -191,6 +214,20 @@ export function BoqPdfPanel({
   const [activeFilter, setActiveFilter] = useState<FilterOption>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [showEmptyCategories, setShowEmptyCategories] = useState(true);
+  const [smartCompressionEnabled, setSmartCompressionEnabled] = useState(true);
+  const [isSavingCompressed, setIsSavingCompressed] = useState(false);
+  const [compressedSaveNotice, setCompressedSaveNotice] = useState<{
+    tone: 'success' | 'info';
+    text: string;
+  } | null>(null);
+  const [missingKeyAlert, setMissingKeyAlert] = useState<string | null>(null);
+  const [isTempKeyModalOpen, setIsTempKeyModalOpen] = useState(false);
+  const [tempKeyInput, setTempKeyInput] = useState(() => getSessionGeminiKey());
+  const [isSavingToFolder, setIsSavingToFolder] = useState(false);
+  const [folderSaveNotice, setFolderSaveNotice] = useState<{
+    tone: 'success' | 'info';
+    text: string;
+  } | null>(null);
 
   const isBusy = Boolean(progressState);
 
@@ -333,10 +370,16 @@ export function BoqPdfPanel({
     handlesRef.current.set(fileId, handle);
     void saveQueuedPdfBytes(fileId, handle.rawBytes);
 
+    const summary = handle.compressionSummary;
     const entry: QueuedPdfFile = {
       id: fileId,
       fileName: handle.fileName,
       sizeBytes: handle.sizeBytes,
+      originalSizeBytes: summary?.originalSizeBytes ?? handle.sizeBytes,
+      compressedSizeBytes: summary?.compressedSizeBytes ?? handle.sizeBytes,
+      compressionMode: summary?.compressionMode ?? 'Original',
+      compressionSavedPercent: summary?.compressionSavedPercent ?? 0,
+      keptOriginal: summary?.keptOriginal ?? true,
       totalPages: handle.totalPages,
       completedPages: 0,
       discipline,
@@ -352,12 +395,13 @@ export function BoqPdfPanel({
     });
   };
 
-  // Validate selected/dropped PDFs locally via pdf-lib and add to queue ONLY (no API calls)
+  // Validate selected/dropped PDFs locally via pdf-lib (+ smart compression if enabled) and add to queue ONLY
   const enqueuePdfFiles = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList);
     if (files.length === 0 || isBusy || isValidatingFiles) return;
 
     setUploadErrors([]);
+    setCompressedSaveNotice(null);
     setIsValidatingFiles(true);
 
     const validationErrors: string[] = [];
@@ -368,28 +412,52 @@ export function BoqPdfPanel({
     }> = [];
     const duplicatesFound: ValidatedPdfHandle[] = [];
 
-    // Track already-queued signatures + batch signatures to catch duplicates in same drop too
+    // Track already-queued signatures + batch signatures using original uploaded file size
     const knownSignatures = new Set(
-      queuedFilesRef.current.map((f) => `${f.fileName}__${f.sizeBytes}`)
+      queuedFilesRef.current.map(
+        (f) => `${f.fileName}__${f.originalSizeBytes ?? f.sizeBytes}`
+      )
     );
 
     for (const file of files) {
       try {
-        const handle = await validateAndLoadPdf(file);
-        const sig = `${handle.fileName}__${handle.sizeBytes}`;
+        const validated = await validateAndLoadPdf(file);
+        const finalHandle = smartCompressionEnabled
+          ? await compressPdfSmart(validated.rawBytes, validated.fileName)
+          : {
+              ...validated,
+              compressionSummary: {
+                originalSizeBytes: validated.sizeBytes,
+                compressedSizeBytes: validated.sizeBytes,
+                compressionMode: 'Original' as const,
+                compressionSavedPercent: 0,
+                keptOriginal: true,
+              },
+            };
+
+        const origSize =
+          finalHandle.compressionSummary?.originalSizeBytes ?? file.size;
+        const sig = `${finalHandle.fileName}__${origSize}`;
         if (knownSignatures.has(sig)) {
-          duplicatesFound.push(handle);
+          duplicatesFound.push(finalHandle);
         } else {
           knownSignatures.add(sig);
           const fileId = `pdf_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+          const summary = finalHandle.compressionSummary;
           nonDuplicateEntries.push({
             id: fileId,
-            handle,
+            handle: finalHandle,
             entry: {
               id: fileId,
-              fileName: handle.fileName,
-              sizeBytes: handle.sizeBytes,
-              totalPages: handle.totalPages,
+              fileName: finalHandle.fileName,
+              sizeBytes: finalHandle.sizeBytes,
+              originalSizeBytes: summary?.originalSizeBytes ?? origSize,
+              compressedSizeBytes:
+                summary?.compressedSizeBytes ?? finalHandle.sizeBytes,
+              compressionMode: summary?.compressionMode ?? 'Original',
+              compressionSavedPercent: summary?.compressionSavedPercent ?? 0,
+              keptOriginal: summary?.keptOriginal ?? true,
+              totalPages: finalHandle.totalPages,
               completedPages: 0,
               discipline: selectedDiscipline,
               status: 'queued',
@@ -426,6 +494,114 @@ export function BoqPdfPanel({
     }
 
     setIsValidatingFiles(false);
+  };
+
+  const handleToggleSmartCompression = async (enabled: boolean) => {
+    if (isBusy || isValidatingFiles) return;
+    setSmartCompressionEnabled(enabled);
+    const currentQueue = queuedFilesRef.current;
+    if (currentQueue.length === 0) return;
+
+    setIsValidatingFiles(true);
+    try {
+      for (const qf of currentQueue) {
+        if (qf.completedPages > 0) continue;
+        const existingHandle = handlesRef.current.get(qf.id);
+        const origBytes =
+          existingHandle?.originalBytes ||
+          existingHandle?.rawBytes ||
+          (await loadQueuedPdfBytes(qf.id));
+        if (!origBytes) continue;
+
+        try {
+          const updatedHandle = enabled
+            ? await compressPdfSmart(origBytes, qf.fileName)
+            : await loadPdfHandleFromBytes(
+                qf.fileName,
+                origBytes.byteLength,
+                origBytes
+              );
+
+          const summary = updatedHandle.compressionSummary ?? {
+            originalSizeBytes: origBytes.byteLength,
+            compressedSizeBytes: updatedHandle.rawBytes.byteLength,
+            compressionMode: 'Original' as const,
+            compressionSavedPercent: 0,
+            keptOriginal: true,
+          };
+
+          handlesRef.current.set(qf.id, {
+            ...updatedHandle,
+            originalBytes: origBytes,
+          });
+          void saveQueuedPdfBytes(qf.id, updatedHandle.rawBytes);
+
+          onChangeQueuedFiles((prev) =>
+            prev.map((item) =>
+              item.id === qf.id
+                ? {
+                    ...item,
+                    sizeBytes: updatedHandle.rawBytes.byteLength,
+                    originalSizeBytes: summary.originalSizeBytes,
+                    compressedSizeBytes: summary.compressedSizeBytes,
+                    compressionMode: summary.compressionMode,
+                    compressionSavedPercent: summary.compressionSavedPercent,
+                    keptOriginal: summary.keptOriginal,
+                  }
+                : item
+            )
+          );
+        } catch {
+          // keep existing queued item as-is if recompression fails
+        }
+      }
+    } finally {
+      setIsValidatingFiles(false);
+    }
+  };
+
+  const handleDownloadSingleCompressed = async (qf: QueuedPdfFile) => {
+    const inMem = handlesRef.current.get(qf.id)?.rawBytes;
+    const bytes = inMem || (await loadQueuedPdfBytes(qf.id));
+    if (!bytes) {
+      setUploadErrors([
+        `تعذر العثور على بيانات الملف «${qf.fileName}» محلياً. يرجى إعادة إرفاقه.`,
+      ]);
+      return;
+    }
+    downloadSingleCompressedPdf(qf.fileName, bytes);
+  };
+
+  const handleSaveCompressedFolder = async () => {
+    if (queuedFiles.length === 0 || isSavingCompressed) return;
+    setIsSavingCompressed(true);
+    setCompressedSaveNotice(null);
+    try {
+      const res = await saveCompressedPdfsToDirectoryOrZip({
+        lang,
+        projectInfo: projectMetadata,
+        queuedFiles,
+        getInMemoryPdfBytes: (id) => handlesRef.current.get(id)?.rawBytes,
+      });
+      if (res.status === 'directory') {
+        setCompressedSaveNotice({
+          tone: 'success',
+          text: `${t.boq.compressedSaveSuccess} ${res.folderPathLabel || ''} (${res.fileCount})`,
+        });
+      } else if (res.status === 'zip_fallback') {
+        setCompressedSaveNotice({
+          tone: 'info',
+          text: `${t.boq.compressedZipFallback} ${res.fileName}`,
+        });
+      } else if (res.status === 'cancelled') {
+        setCompressedSaveNotice({
+          tone: 'info',
+          text: t.projectInfo.folderSaveCancelled,
+        });
+      }
+    } finally {
+      setIsSavingCompressed(false);
+    }
   };
 
   const handleConfirmPendingDuplicates = () => {
@@ -517,8 +693,16 @@ export function BoqPdfPanel({
     if (pendingFiles.length === 0) return;
 
     setUploadErrors([]);
+    setMissingKeyAlert(null);
     setIsPausedBannerVisible(false);
     pauseRequestedRef.current = false;
+
+    // Preflight key check: halt before sending any page if neither server env key nor session key exists
+    const serverKeyOk = await fetchServerKeyStatus();
+    if (!serverKeyOk && !getSessionGeminiKey()) {
+      setMissingKeyAlert(t.boq.missingApiKeyTitle);
+      return;
+    }
 
     const abortController = new AbortController();
     runAbortControllerRef.current = abortController;
@@ -530,10 +714,11 @@ export function BoqPdfPanel({
     );
 
     const missingErrors: string[] = [];
+    let haltedForMissingKey = false;
 
     try {
       for (const queuedItem of queueSnapshot) {
-        if (pauseRequestedRef.current) break;
+        if (pauseRequestedRef.current || haltedForMissingKey) break;
 
         // Read latest status/completedPages/discipline
         const latestAtStart =
@@ -590,7 +775,7 @@ export function BoqPdfPanel({
           pageIdx < handle.totalPages;
           pageIdx++
         ) {
-          if (pauseRequestedRef.current) {
+          if (pauseRequestedRef.current || haltedForMissingKey) {
             pausedDuringFile = true;
             break;
           }
@@ -646,7 +831,7 @@ export function BoqPdfPanel({
             continue;
           }
 
-          if (pauseRequestedRef.current) {
+          if (pauseRequestedRef.current || haltedForMissingKey) {
             pausedDuringFile = true;
             break;
           }
@@ -702,6 +887,12 @@ export function BoqPdfPanel({
               extractedItems: response.items,
             });
           } catch (pageErr) {
+            if (pageErr instanceof MissingGeminiKeyError) {
+              haltedForMissingKey = true;
+              pausedDuringFile = true;
+              setMissingKeyAlert(pageErr.message);
+              break;
+            }
             if (
               pageErr instanceof TakeoffPausedError ||
               pauseRequestedRef.current
@@ -749,7 +940,7 @@ export function BoqPdfPanel({
           );
         }
 
-        if (pausedDuringFile || pauseRequestedRef.current) {
+        if (haltedForMissingKey || pausedDuringFile || pauseRequestedRef.current) {
           onChangeQueuedFiles((prev) =>
             prev.map((qf) => {
               if (qf.id === latestAtStart.id) {
@@ -762,7 +953,9 @@ export function BoqPdfPanel({
               return qf;
             })
           );
-          setIsPausedBannerVisible(true);
+          if (!haltedForMissingKey) {
+            setIsPausedBannerVisible(true);
+          }
           break;
         } else {
           onChangeQueuedFiles((prev) =>
@@ -868,6 +1061,10 @@ export function BoqPdfPanel({
       void finalPayloadBase64;
       void finalPayloadMimeType;
     } catch (err) {
+      if (err instanceof MissingGeminiKeyError) {
+        setMissingKeyAlert(err.message);
+        return;
+      }
       const reason =
         err instanceof Error ? err.message : 'فشلت إعادة تحليل الصفحة.';
       onRecordFailedPage({
@@ -940,6 +1137,44 @@ export function BoqPdfPanel({
     remainingQueuedPages > 0 &&
     !isBusy &&
     !isValidatingFiles;
+
+  const autoExcelFileName = useMemo(
+    () => buildBoqFileName(projectMetadata, 'xlsx', lang),
+    [projectMetadata, lang]
+  );
+
+  const handleSaveToClientFolder = async () => {
+    if (items.length === 0 || isSavingToFolder) return;
+    setIsSavingToFolder(true);
+    setFolderSaveNotice(null);
+    try {
+      const res = await saveBoqToClientDirectory({
+        items,
+        lang,
+        projectInfo: projectMetadata,
+        queuedFiles,
+        getInMemoryPdfBytes: (id) => handlesRef.current.get(id)?.rawBytes,
+      });
+      if (res.status === 'directory') {
+        setFolderSaveNotice({
+          tone: 'success',
+          text: `${t.projectInfo.folderSaveSuccess} ${res.folderPathLabel || ''} (${res.fileName})`,
+        });
+      } else if (res.status === 'download_fallback') {
+        setFolderSaveNotice({
+          tone: 'info',
+          text: `${t.projectInfo.folderFallbackDownload} ${res.fileName}`,
+        });
+      } else {
+        setFolderSaveNotice({
+          tone: 'info',
+          text: t.projectInfo.folderSaveCancelled,
+        });
+      }
+    } finally {
+      setIsSavingToFolder(false);
+    }
+  };
 
   return (
     <section
@@ -1071,6 +1306,142 @@ export function BoqPdfPanel({
         </div>
       </div>
 
+      {/* Project Metadata (3 fields linked to Excel/Print header & client folder save) */}
+      <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100">
+              {t.projectInfo.cardTitle}
+            </h3>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              {t.projectInfo.cardHint}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <span
+              dir="ltr"
+              className="px-2.5 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#090D16] font-mono text-[11px] text-slate-600 dark:text-slate-300"
+            >
+              {autoExcelFileName}
+            </span>
+
+            <button
+              type="button"
+              disabled={items.length === 0}
+              onClick={() => exportBoqToExcel(items, lang, projectMetadata)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-semibold transition-colors cursor-pointer"
+            >
+              <span>{t.exports.exportExcel}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={items.length === 0 || isSavingToFolder}
+              onClick={() => void handleSaveToClientFolder()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#C59B4E]/60 bg-[#C59B4E]/15 text-[#9A732B] dark:text-[#C59B4E] hover:bg-[#C59B4E]/25 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-semibold transition-colors cursor-pointer"
+            >
+              {isSavingToFolder ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : (
+                <FolderDown className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>
+                {isSavingToFolder
+                  ? t.exports.savingToFolder
+                  : t.exports.saveToClientFolder}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={items.length === 0}
+              onClick={() => window.print()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#38BDF8]/50 bg-[#38BDF8]/10 text-[#0284C7] dark:text-[#38BDF8] hover:bg-[#38BDF8]/20 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-semibold transition-colors cursor-pointer"
+            >
+              <Printer className="w-3.5 h-3.5 shrink-0" />
+              <span>{t.exports.printBoq}</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <label className="space-y-1 text-xs">
+            <span className="font-semibold text-slate-700 dark:text-slate-300 block">
+              {t.projectInfo.clientName}
+            </span>
+            <input
+              type="text"
+              value={projectMetadata.clientName}
+              onChange={(e) =>
+                onChangeProjectMetadata({
+                  ...projectMetadata,
+                  clientName: e.target.value,
+                })
+              }
+              placeholder={t.projectInfo.clientPlaceholder}
+              className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#090D16] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#C59B4E]"
+            />
+          </label>
+
+          <label className="space-y-1 text-xs">
+            <span className="font-semibold text-slate-700 dark:text-slate-300 block">
+              {t.projectInfo.consultantName}
+            </span>
+            <input
+              type="text"
+              value={projectMetadata.consultantName}
+              onChange={(e) =>
+                onChangeProjectMetadata({
+                  ...projectMetadata,
+                  consultantName: e.target.value,
+                })
+              }
+              placeholder={t.projectInfo.consultantPlaceholder}
+              className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#090D16] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#C59B4E]"
+            />
+          </label>
+
+          <label className="space-y-1 text-xs">
+            <span className="font-semibold text-slate-700 dark:text-slate-300 block">
+              {t.projectInfo.projectDescription}
+            </span>
+            <input
+              type="text"
+              value={projectMetadata.projectDescription}
+              onChange={(e) =>
+                onChangeProjectMetadata({
+                  ...projectMetadata,
+                  projectDescription: e.target.value,
+                })
+              }
+              placeholder={t.projectInfo.projectDescPlaceholder}
+              className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#090D16] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#C59B4E]"
+            />
+          </label>
+        </div>
+
+        {folderSaveNotice && (
+          <div
+            className={`rounded-lg px-3 py-2 text-xs font-medium flex items-center justify-between gap-2 ${
+              folderSaveNotice.tone === 'success'
+                ? 'bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                : 'bg-[#38BDF8]/10 border border-[#38BDF8]/30 text-slate-700 dark:text-slate-200'
+            }`}
+          >
+            <span>{folderSaveNotice.text}</span>
+            <button
+              type="button"
+              onClick={() => setFolderSaveNotice(null)}
+              className="text-xs opacity-70 hover:opacity-100 cursor-pointer"
+              aria-label="Close"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+      </div>
+
       {/* Multi-PDF Drag & Drop Intake Card + Manual Queue + Per-Page Progress */}
       <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1147,7 +1518,11 @@ export function BoqPdfPanel({
             </div>
             <div className="space-y-0.5">
               <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                {isValidatingFiles ? t.boq.queueValidating : t.boq.dropTitle}
+                {isValidatingFiles
+                  ? smartCompressionEnabled
+                    ? t.boq.smartCompressionCompressing
+                    : t.boq.queueValidating
+                  : t.boq.dropTitle}
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {t.boq.dropHint}
@@ -1224,6 +1599,61 @@ export function BoqPdfPanel({
             </div>
           </div>
 
+          {/* Visible Smart Local Compression Bar ABOVE File Cards */}
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+            <label className="inline-flex items-center gap-2.5 text-xs font-semibold text-slate-800 dark:text-slate-200 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={smartCompressionEnabled}
+                disabled={isBusy || isValidatingFiles}
+                onChange={(e) =>
+                  void handleToggleSmartCompression(e.target.checked)
+                }
+                className="w-4 h-4 rounded border-slate-300 dark:border-slate-600 accent-[#C59B4E] cursor-pointer"
+              />
+              <Sparkles className="w-3.5 h-3.5 text-[#C59B4E] shrink-0" />
+              <span>{t.boq.smartCompressionLabel}</span>
+            </label>
+
+            <button
+              type="button"
+              disabled={queuedFiles.length === 0 || isSavingCompressed || isBusy}
+              onClick={() => void handleSaveCompressedFolder()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#38BDF8]/50 bg-[#38BDF8]/10 text-[#0284C7] dark:text-[#38BDF8] hover:bg-[#38BDF8]/20 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
+            >
+              {isSavingCompressed ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : (
+                <FolderDown className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>
+                {isSavingCompressed
+                  ? t.boq.savingCompressedBtn
+                  : t.boq.saveCompressedFolderBtn}
+              </span>
+            </button>
+          </div>
+
+          {compressedSaveNotice && (
+            <div
+              className={`rounded-lg px-3 py-2 text-xs font-medium flex items-center justify-between gap-2 ${
+                compressedSaveNotice.tone === 'success'
+                  ? 'bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-[#38BDF8]/10 border border-[#38BDF8]/30 text-slate-700 dark:text-slate-200'
+              }`}
+            >
+              <span>{compressedSaveNotice.text}</span>
+              <button
+                type="button"
+                onClick={() => setCompressedSaveNotice(null)}
+                className="text-xs opacity-70 hover:opacity-100 cursor-pointer"
+                aria-label="Close"
+              >
+                ✕
+              </button>
+            </div>
+          )}
+
           {queuedFiles.length === 0 ? (
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {t.boq.queueEmptyHint}
@@ -1236,54 +1666,118 @@ export function BoqPdfPanel({
                 const needsReattach = Boolean(
                   missingHandleIds[qf.id] && !isDone
                 );
+                const origBytes = qf.originalSizeBytes ?? qf.sizeBytes;
+                const compBytes = qf.compressedSizeBytes ?? qf.sizeBytes;
+                const savedPct =
+                  qf.compressionSavedPercent ??
+                  (origBytes > 0 && compBytes < origBytes
+                    ? Math.round(((origBytes - compBytes) / origBytes) * 100)
+                    : 0);
+                const modeLabel = qf.compressionMode || 'Vector';
 
                 return (
                   <div
                     key={qf.id}
                     className="py-2.5 first:pt-1 last:pb-1 flex flex-col md:flex-row md:items-center justify-between gap-2.5 text-xs"
                   >
-                    <div className="flex flex-wrap items-center gap-2 min-w-0">
-                      <FileText className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
-                      <span
-                        dir="ltr"
-                        className="font-mono font-semibold text-slate-800 dark:text-slate-100 truncate max-w-[260px] sm:max-w-sm"
-                        title={qf.fileName}
-                      >
-                        {qf.fileName}
-                      </span>
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <FileText className="w-3.5 h-3.5 text-[#38BDF8] shrink-0" />
+                        <span
+                          dir="ltr"
+                          className="font-mono font-semibold text-slate-800 dark:text-slate-100 truncate max-w-[260px] sm:max-w-sm"
+                          title={qf.fileName}
+                        >
+                          {qf.fileName}
+                        </span>
 
-                      <span className="px-2 py-0.5 rounded bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                        {qf.completedPages > 0 && !isDone ? (
-                          <>
-                            <span dir="ltr">
-                              {qf.completedPages}/{qf.totalPages}
-                            </span>{' '}
-                            {t.boq.pagesCountUnit}
-                          </>
-                        ) : (
-                          <>
-                            <span dir="ltr">{qf.totalPages}</span>{' '}
-                            {t.boq.pagesCountUnit}
-                          </>
-                        )}
-                      </span>
+                        <span className="px-2 py-0.5 rounded bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-700 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                          {qf.completedPages > 0 && !isDone ? (
+                            <>
+                              <span dir="ltr">
+                                {qf.completedPages}/{qf.totalPages}
+                              </span>{' '}
+                              {t.boq.pagesCountUnit}
+                            </>
+                          ) : (
+                            <>
+                              <span dir="ltr">{qf.totalPages}</span>{' '}
+                              {t.boq.pagesCountUnit}
+                            </>
+                          )}
+                        </span>
 
-                      <span
-                        className={`px-2 py-0.5 rounded text-[11px] font-medium ${
-                          effectiveStatus === 'completed'
-                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                            : effectiveStatus === 'processing'
-                              ? 'bg-[#38BDF8]/15 text-[#38BDF8]'
-                              : effectiveStatus === 'paused'
-                                ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                        <span
+                          className={`px-2 py-0.5 rounded text-[11px] font-medium ${
+                            effectiveStatus === 'completed'
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                              : effectiveStatus === 'processing'
+                                ? 'bg-[#38BDF8]/15 text-[#38BDF8]'
+                                : effectiveStatus === 'paused'
+                                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                  : 'bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {t.boq.queueStatuses[effectiveStatus]}
+                        </span>
+                      </div>
+
+                      {/* Size & Smart Compression Savings Line */}
+                      <div className="flex flex-wrap items-center gap-2 ps-5 text-[11px] text-slate-600 dark:text-slate-400">
+                        <span dir="ltr" className="font-mono tabular-nums">
+                          {formatFileSizeLabel(origBytes)} &rarr;{' '}
+                          <strong className="text-slate-800 dark:text-slate-200">
+                            {formatFileSizeLabel(compBytes)}
+                          </strong>
+                        </span>
+                        <span className="text-slate-400" aria-hidden="true">
+                          |
+                        </span>
+                        <span
+                          className={
+                            savedPct > 0
+                              ? 'font-semibold text-emerald-600 dark:text-emerald-400'
+                              : 'text-slate-500 dark:text-slate-400'
+                          }
+                        >
+                          {t.boq.compressionSavedWord}{' '}
+                          <span dir="ltr" className="font-mono tabular-nums">
+                            {savedPct}%
+                          </span>
+                          {qf.keptOriginal && savedPct === 0 && modeLabel !== 'Original'
+                            ? ` (${t.boq.compressionKeptOriginal})`
+                            : ''}
+                        </span>
+                        <span className="text-slate-400" aria-hidden="true">
+                          |
+                        </span>
+                        <span
+                          dir="ltr"
+                          className={`font-mono font-semibold px-1.5 py-0.5 rounded text-[10px] ${
+                            modeLabel === 'Vector'
+                              ? 'bg-[#38BDF8]/15 text-[#0284C7] dark:text-[#38BDF8]'
+                              : modeLabel === 'Scanned'
+                                ? 'bg-[#C59B4E]/15 text-[#9A732B] dark:text-[#C59B4E]'
                                 : 'bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                        }`}
-                      >
-                        {t.boq.queueStatuses[effectiveStatus]}
-                      </span>
+                          }`}
+                        >
+                          {modeLabel}
+                        </span>
+                      </div>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleDownloadSingleCompressed(qf)}
+                        title={t.boq.downloadSingleCompressedBtn}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-700 dark:text-slate-200 hover:border-[#C59B4E] hover:text-[#C59B4E] disabled:opacity-40 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer"
+                      >
+                        <Download className="w-3 h-3 shrink-0" />
+                        <span>{t.boq.downloadSingleCompressedBtn}</span>
+                      </button>
+
                       {needsReattach && (
                         <button
                           type="button"
@@ -1366,6 +1860,33 @@ export function BoqPdfPanel({
             )}
           </div>
         </div>
+
+        {/* Missing Gemini API Key Banner (Immediate Loop Halt) */}
+        {missingKeyAlert && (
+          <div
+            role="alert"
+            className="rounded-xl border border-red-400/60 bg-red-50 dark:bg-red-950/30 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-red-800 dark:text-red-200"
+          >
+            <div className="flex items-start gap-2.5">
+              <KeyRound className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+              <span className="font-semibold leading-relaxed">
+                {missingKeyAlert}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setTempKeyInput(getSessionGeminiKey());
+                setIsTempKeyModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#C59B4E] text-[#090D16] hover:bg-[#b58c41] text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <KeyRound className="w-3.5 h-3.5 shrink-0" />
+              <span>{t.boq.openTempKeyModalBtn}</span>
+            </button>
+          </div>
+        )}
 
         {/* Paused Notification Banner */}
         {!isBusy && (isPausedBannerVisible || hasPausedFiles) && (
@@ -1693,6 +2214,88 @@ export function BoqPdfPanel({
           onResolveAudit={onResolveAudit}
         />
       </div>
+
+      {/* Session-Only Temporary Gemini API Key Modal (Shown only when requested on missing server key) */}
+      {isTempKeyModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="temp-gemini-key-title"
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] p-5 space-y-4 shadow-xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <KeyRound className="w-5 h-5 text-[#C59B4E] shrink-0" />
+                <h3
+                  id="temp-gemini-key-title"
+                  className="text-sm font-bold text-slate-900 dark:text-white"
+                >
+                  {t.boq.tempKeyModalTitle}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsTempKeyModalOpen(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                aria-label={t.boq.tempKeyCloseBtn}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              {t.boq.tempKeyModalDesc}
+            </p>
+
+            <input
+              type="password"
+              dir="ltr"
+              autoComplete="off"
+              value={tempKeyInput}
+              onChange={(e) => setTempKeyInput(e.target.value)}
+              placeholder={t.boq.tempKeyPlaceholder}
+              className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-[#090D16] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#C59B4E]"
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setSessionGeminiKey('');
+                  setTempKeyInput('');
+                }}
+                className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                {t.boq.tempKeyClearBtn}
+              </button>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setIsTempKeyModalOpen(false)}
+                  className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer"
+                >
+                  {t.boq.tempKeyCloseBtn}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSessionGeminiKey(tempKeyInput);
+                    if (tempKeyInput.trim()) {
+                      setMissingKeyAlert(null);
+                    }
+                    setIsTempKeyModalOpen(false);
+                  }}
+                  className="px-4 py-1.5 rounded-lg bg-[#C59B4E] text-[#090D16] hover:bg-[#b58c41] text-xs font-bold cursor-pointer"
+                >
+                  {t.boq.tempKeySaveBtn}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

@@ -25,23 +25,23 @@ export function getPhaseForCategory(categoryId: string): number {
   switch (categoryId) {
     case '01':
     case '02':
-      return 1;
     case '03':
-    case '14':
-      return 2;
     case '04':
+      return 1;
     case '05':
-    case '08':
-      return 3;
+      return 2;
     case '06':
-    case '07':
+    case '08':
     case '09':
+      return 3;
+    case '07':
     case '10':
     case '11':
     case '12':
     case '13':
-      return 4;
+    case '14':
     case '15':
+      return 4;
     case '16':
     default:
       return 5;
@@ -304,18 +304,18 @@ export function buildDynamicBimModel(
 
   if (typology === 'boundary_only') {
     const wallItem =
-      findByKeyword(['سور', 'boundary', 'fence', 'perimeter']) ||
-      pickItem('16', '04');
+      findByKeyword(['سور', 'boundary', 'fence', 'perimeter', 'compound']) ||
+      pickItem('16', '06');
     const tieBeamItem =
       findByKeyword(['شداد', 'tie beam', 'ground beam', 'أساس', 'خرسانة']) ||
-      pickItem('03', '02');
+      pickItem('04', '02');
     const gateItem =
-      findByKeyword(['بواب', 'gate']) || pickItem('08', '16');
+      findByKeyword(['بواب', 'gate']) || pickItem('16', '09', '10');
     const manholeItem =
-      findByKeyword(['منهول', 'مناهيل', 'manhole']) || pickItem('11');
+      findByKeyword(['منهول', 'مناهيل', 'manhole']) || pickItem('13');
     const hasantakItem =
-      findByKeyword(['حصنتك', 'hasantak', 'fire', 'حريق']) || pickItem('16');
-    const lightItem = pickItem('12');
+      findByKeyword(['حصنتك', 'hasantak', 'fire', 'حريق', 'smoke']) || pickItem('16');
+    const lightItem = pickItem('11');
 
     renderPerimeterBoundary(
       11.5,
@@ -339,19 +339,19 @@ export function buildDynamicBimModel(
       registerMesh(annex, annexWall, annexColor, 3);
     }
   } else if (typology === 'warehouse') {
-    const earthItem = pickItem('02', '01');
+    const earthItem = pickItem('02', '01', '03');
     const steelOrConcreteItem =
       findByKeyword(['steel', 'portal', 'truss', 'جمالون', 'هيكل معدني']) ||
-      pickItem('03');
-    const concreteSlabItem = pickItem('03', '02');
-    const claddingItem = pickItem('04', '10', '05');
+      pickItem('05', '04');
+    const concreteSlabItem = pickItem('04', '05', '02');
+    const claddingItem = pickItem('06', '07', '08');
     const loadingDoorItem =
       findByKeyword(['loading', 'roller', 'شتر', 'تحميل', 'أبواب', 'door']) ||
-      pickItem('08');
-    const mepItem = pickItem('13', '12', '11');
+      pickItem('09', '10');
+    const mepItem = pickItem('15', '11', '13', '12', '14');
     const hasantakItem =
-      findByKeyword(['حصنتك', 'hasantak', 'fire']) || pickItem('16');
-    const wallItem = findByKeyword(['سور', 'boundary', 'fence']);
+      findByKeyword(['حصنتك', 'hasantak', 'fire', 'smoke']) || pickItem('16');
+    const wallItem = findByKeyword(['سور', 'boundary', 'fence', 'compound']);
     const manholeItem = findByKeyword(['منهول', 'مناهيل', 'manhole']);
 
     const baySpan = 12; // X width
@@ -499,19 +499,19 @@ export function buildDynamicBimModel(
     }
   } else {
     // VILLA TYPOLOGY: Rooms, Concrete Columns, Slabs, Windows & Doors, MEP, External Boundary
-    const earthItem = pickItem('02', '01');
-    const concreteItem = pickItem('03');
-    const masonryItem = pickItem('04');
-    const waterproofItem = pickItem('05');
-    const finishItem = pickItem('06', '07', '09', '10');
-    const openingsItem = pickItem('08');
-    const mepItem = pickItem('13', '12', '11');
-    const elevatorItem = pickItem('14');
-    const poolItem = pickItem('15');
-    const wallItem = findByKeyword(['سور', 'boundary', 'fence']);
+    const earthItem = pickItem('02', '01', '04');
+    const concreteItem = pickItem('05', '04');
+    const masonryItem = pickItem('06');
+    const waterproofItem = pickItem('08');
+    const finishItem = pickItem('07', '10');
+    const openingsItem = pickItem('09', '10');
+    const mepItem = pickItem('15', '11', '13', '12', '14');
+    const elevatorItem = findByKeyword(['elevator', 'lift', 'مصعد']);
+    const poolItem = findByKeyword(['pool', 'مسبح', 'interlock', 'إنترلوك']);
+    const wallItem = findByKeyword(['سور', 'boundary', 'fence', 'compound']);
     const gateItem = findByKeyword(['بواب', 'gate']);
     const manholeItem = findByKeyword(['منهول', 'مناهيل', 'manhole']);
-    const hasantakItem = findByKeyword(['حصنتك', 'hasantak', 'fire']);
+    const hasantakItem = findByKeyword(['حصنتك', 'hasantak', 'fire', 'smoke']);
 
     const villaW = 10.0;
     const villaD = 8.4;

@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BimViewport } from './components/BimViewport';
 import { BoqPdfPanel, type CommitPagePayload } from './components/BoqPdfPanel';
+import { BoqPrintSheet } from './components/BoqPrintSheet';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { TopHeader } from './components/TopHeader';
 import {
@@ -26,6 +27,7 @@ import {
   type BoqItem,
   type FailedPdfPage,
   type ProcessedPdfFile,
+  type ProjectMetadata,
   type ProjectTypology,
   type QueuedPdfFile,
   type TypologySelection,
@@ -35,11 +37,18 @@ const STORAGE_THEME_KEY = 'almeezan_theme';
 const STORAGE_LANG_KEY = 'almeezan_lang';
 const STORAGE_DRAFT_KEY = 'almeezan_boq_draft_v1';
 
+const EMPTY_PROJECT_METADATA: ProjectMetadata = {
+  clientName: '',
+  consultantName: '',
+  projectDescription: '',
+};
+
 interface SavedDraftState {
   boqItems: BoqItem[];
   processedFiles: ProcessedPdfFile[];
   queuedFiles: QueuedPdfFile[];
   failedPages: FailedPdfPage[];
+  projectMetadata: ProjectMetadata;
   aiProjectType: ProjectTypology | null;
   typologySelection: TypologySelection;
   lastSavedAt: number | null;
@@ -74,6 +83,7 @@ function readInitialDraft(): SavedDraftState {
         processedFiles: [],
         queuedFiles: [],
         failedPages: [],
+        projectMetadata: { ...EMPTY_PROJECT_METADATA },
         aiProjectType: null,
         typologySelection: 'auto',
         lastSavedAt: null,
@@ -88,6 +98,22 @@ function readInitialDraft(): SavedDraftState {
       status: qf.status === 'processing' ? 'paused' : qf.status || 'queued',
     }));
 
+    const parsedMeta = parsed.projectMetadata;
+    const projectMetadata: ProjectMetadata = {
+      clientName:
+        parsedMeta && typeof parsedMeta.clientName === 'string'
+          ? parsedMeta.clientName
+          : '',
+      consultantName:
+        parsedMeta && typeof parsedMeta.consultantName === 'string'
+          ? parsedMeta.consultantName
+          : '',
+      projectDescription:
+        parsedMeta && typeof parsedMeta.projectDescription === 'string'
+          ? parsedMeta.projectDescription
+          : '',
+    };
+
     return {
       boqItems: Array.isArray(parsed.boqItems) ? parsed.boqItems : [],
       processedFiles: Array.isArray(parsed.processedFiles)
@@ -95,6 +121,7 @@ function readInitialDraft(): SavedDraftState {
         : [],
       queuedFiles: normalizedQueued,
       failedPages: Array.isArray(parsed.failedPages) ? parsed.failedPages : [],
+      projectMetadata,
       aiProjectType:
         parsed.aiProjectType === 'villa' ||
         parsed.aiProjectType === 'warehouse' ||
@@ -116,6 +143,7 @@ function readInitialDraft(): SavedDraftState {
       processedFiles: [],
       queuedFiles: [],
       failedPages: [],
+      projectMetadata: { ...EMPTY_PROJECT_METADATA },
       aiProjectType: null,
       typologySelection: 'auto',
       lastSavedAt: null,
@@ -149,6 +177,9 @@ export default function App() {
   const [failedPages, setFailedPages] = useState<FailedPdfPage[]>(
     initialDraft.failedPages
   );
+  const [projectMetadata, setProjectMetadata] = useState<ProjectMetadata>(
+    initialDraft.projectMetadata
+  );
   const [aiProjectType, setAiProjectType] = useState<ProjectTypology | null>(
     initialDraft.aiProjectType
   );
@@ -173,13 +204,18 @@ export default function App() {
     return inferProjectTypology(boqItems, aiProjectType);
   }, [typologySelection, boqItems, aiProjectType]);
 
-  // Persist local draft automatically (BOQ items, queue list, progress, failed pages)
+  // Persist local draft automatically (BOQ items, project metadata, queue list, progress, failed pages)
   useEffect(() => {
+    const hasMeta =
+      projectMetadata.clientName.trim().length > 0 ||
+      projectMetadata.consultantName.trim().length > 0 ||
+      projectMetadata.projectDescription.trim().length > 0;
     if (
       boqItems.length === 0 &&
       processedFiles.length === 0 &&
       queuedFiles.length === 0 &&
       failedPages.length === 0 &&
+      !hasMeta &&
       lastSavedAt === null
     ) {
       return;
@@ -193,6 +229,7 @@ export default function App() {
       processedFiles,
       queuedFiles,
       failedPages: lightweightFailedPages,
+      projectMetadata,
       aiProjectType,
       typologySelection,
       lastSavedAt: now,
@@ -212,7 +249,7 @@ export default function App() {
         // ignore storage quota limits cleanly
       }
     }
-  }, [boqItems, processedFiles, queuedFiles, failedPages, aiProjectType, typologySelection]);
+  }, [boqItems, processedFiles, queuedFiles, failedPages, projectMetadata, aiProjectType, typologySelection]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -400,6 +437,7 @@ export default function App() {
     setProcessedFiles([]);
     setQueuedFiles([]);
     setFailedPages([]);
+    setProjectMetadata({ ...EMPTY_PROJECT_METADATA });
     setAiProjectType(null);
     setSelectedBoqItemId(null);
     setLastSavedAt(null);
@@ -446,24 +484,29 @@ export default function App() {
 
   const handleExportExcel = () => {
     if (boqItems.length === 0) return;
-    exportBoqToExcel(boqItems, lang);
+    exportBoqToExcel(boqItems, lang, projectMetadata);
   };
 
   const handleExportPdf = async () => {
     if (boqItems.length === 0 || isExportingPdf) return;
     setIsExportingPdf(true);
     try {
-      await exportBoqToPdf(boqItems);
+      await exportBoqToPdf(boqItems, projectMetadata, lang);
     } finally {
       setIsExportingPdf(false);
     }
+  };
+
+  const handlePrintBoq = () => {
+    if (boqItems.length === 0) return;
+    window.print();
   };
 
   const t = TRANSLATIONS[lang];
 
   return (
     <ErrorBoundary>
-      <div className="min-h-screen flex flex-col bg-[#F8FAFC] dark:bg-[#090D16] text-slate-900 dark:text-slate-100 transition-colors duration-200">
+      <div className="print:hidden min-h-screen flex flex-col bg-[#F8FAFC] dark:bg-[#090D16] text-slate-900 dark:text-slate-100 transition-colors duration-200">
         <TopHeader
           t={t}
           lang={lang}
@@ -474,6 +517,7 @@ export default function App() {
           onChangeMode={setWorkspaceMode}
           onExportExcel={handleExportExcel}
           onExportPdf={() => void handleExportPdf()}
+          onPrintBoq={handlePrintBoq}
           onToggleTheme={() =>
             setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))
           }
@@ -496,6 +540,8 @@ export default function App() {
                 expandedCategories={expandedCategories}
                 selectedItemId={selectedBoqItemId}
                 focusRequestKey={focusRequestKey}
+                projectMetadata={projectMetadata}
+                onChangeProjectMetadata={setProjectMetadata}
                 onToggleCategory={handleToggleCategory}
                 onExpandAll={handleExpandAll}
                 onSelectItem={(id) => setSelectedBoqItemId(id)}
@@ -545,6 +591,8 @@ export default function App() {
                   expandedCategories={expandedCategories}
                   selectedItemId={selectedBoqItemId}
                   focusRequestKey={focusRequestKey}
+                  projectMetadata={projectMetadata}
+                  onChangeProjectMetadata={setProjectMetadata}
                   onToggleCategory={handleToggleCategory}
                   onExpandAll={handleExpandAll}
                   onSelectItem={(id) => setSelectedBoqItemId(id)}
@@ -578,6 +626,12 @@ export default function App() {
           )}
         </main>
       </div>
+
+      <BoqPrintSheet
+        items={boqItems}
+        lang={lang}
+        projectMetadata={projectMetadata}
+      />
     </ErrorBoundary>
   );
 }
