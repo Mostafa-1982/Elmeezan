@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -29,7 +30,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { Language, TranslationBundle } from '../i18n/translations';
+import type { Language, ThemeMode, TranslationBundle } from '../i18n/translations';
 import {
   loadQueuedPdfBytes,
   saveQueuedPdfBytes,
@@ -59,17 +60,28 @@ import {
 } from '../services/takeoffApi';
 import {
   DISCIPLINE_LABELS,
+  isLumpSumDuplicateExempt,
   type BoqAuditStatus,
   type BoqItem,
+  type BoqSourceBox,
+  type BoqZoneKey,
   type EngineeringDiscipline,
   type ExtractedPdfItemPayload,
   type FailedPdfPage,
   type PdfProgressState,
   type ProcessedPdfFile,
   type ProjectMetadata,
+  type ProjectTypology,
   type QueuedPdfFile,
+  type TypologySelection,
 } from '../types/boq';
 import { BoqCategoryAccordion, formatAed } from './BoqCategoryAccordion';
+import {
+  LiveDimensionPreviewPanel,
+  type ApplyPdfMeasurementPayload,
+  type PreviewMode,
+  type PreviewZoneFilter,
+} from './LiveDimensionPreviewPanel';
 
 export interface CommitPagePayload {
   fileId: string;
@@ -84,6 +96,7 @@ export interface CommitPagePayload {
 interface BoqPdfPanelProps {
   t: TranslationBundle;
   lang: Language;
+  theme: ThemeMode;
   compact?: boolean;
   items: BoqItem[];
   processedFiles: ProcessedPdfFile[];
@@ -94,6 +107,9 @@ interface BoqPdfPanelProps {
   selectedItemId?: string | null;
   focusRequestKey?: number;
   projectMetadata: ProjectMetadata;
+  typologySelection: TypologySelection;
+  resolvedTypology: ProjectTypology;
+  onChangeTypology: (selection: TypologySelection) => void;
   onChangeProjectMetadata: (next: ProjectMetadata) => void;
   onToggleCategory: (categoryId: string) => void;
   onExpandAll: (expand: boolean) => void;
@@ -104,13 +120,23 @@ interface BoqPdfPanelProps {
   onRecordFailedPage: (page: FailedPdfPage) => void;
   onRemoveFailedPage: (failedPageId: string) => void;
   onUpdateQuantity: (itemId: string, quantity: number) => void;
+  onUpdateZoneQuantity: (
+    itemId: string,
+    zone: BoqZoneKey,
+    quantity: number
+  ) => void;
+  onAddManualSourceBox: (itemId: string, box: BoqSourceBox) => void;
+  onDeleteSourceBox: (itemId: string, boxId: string) => void;
+  onApplyPdfMeasurement: (
+    payload: ApplyPdfMeasurementPayload
+  ) => { itemId: string; categoryId: string } | void;
   onUpdateUnitPrice: (itemId: string, unitPrice: number) => void;
   onToggleResponsibility: (itemId: string) => void;
   onResolveAudit: (itemId: string) => void;
   onClearAll: () => void;
 }
 
-type FilterOption = 'all' | BoqAuditStatus;
+type FilterOption = 'all' | 'needs_review' | BoqAuditStatus;
 
 const DISCIPLINE_OPTIONS: EngineeringDiscipline[] = [
   'general',
@@ -154,6 +180,7 @@ function formatFilesPagesSummary(
 export function BoqPdfPanel({
   t,
   lang,
+  theme,
   compact = false,
   items,
   processedFiles,
@@ -164,6 +191,9 @@ export function BoqPdfPanel({
   selectedItemId = null,
   focusRequestKey = 0,
   projectMetadata,
+  typologySelection,
+  resolvedTypology,
+  onChangeTypology,
   onChangeProjectMetadata,
   onToggleCategory,
   onExpandAll,
@@ -174,6 +204,10 @@ export function BoqPdfPanel({
   onRecordFailedPage,
   onRemoveFailedPage,
   onUpdateQuantity,
+  onUpdateZoneQuantity,
+  onAddManualSourceBox,
+  onDeleteSourceBox,
+  onApplyPdfMeasurement,
   onUpdateUnitPrice,
   onToggleResponsibility,
   onResolveAudit,
@@ -182,6 +216,8 @@ export function BoqPdfPanel({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const reattachInputRef = useRef<HTMLInputElement | null>(null);
   const reattachTargetIdRef = useRef<string | null>(null);
+  const previewAttachInputRef = useRef<HTMLInputElement | null>(null);
+  const previewAttachFileNameRef = useRef<string>('');
 
   const itemsRef = useRef<BoqItem[]>(items);
   itemsRef.current = items;
@@ -228,6 +264,14 @@ export function BoqPdfPanel({
     tone: 'success' | 'info';
     text: string;
   } | null>(null);
+  const [previewState, setPreviewState] = useState<{
+    itemId: string | null;
+    initialFileName?: string;
+    zone: PreviewZoneFilter;
+    mode: PreviewMode;
+  } | null>(null);
+  const [localFocusKey, setLocalFocusKey] = useState(0);
+  const [previewAttachTick, setPreviewAttachTick] = useState(0);
 
   const isBusy = Boolean(progressState);
 
@@ -296,41 +340,108 @@ export function BoqPdfPanel({
     }
   }, [selectedItemId, focusRequestKey]);
 
-  // Compute live financial KPIs in AED (5% UAE VAT)
-  const { subtotal, vatAmount, grandTotal, totalConflicts, filterCounts } =
-    useMemo(() => {
-      let sub = 0;
-      let conflicts = 0;
-      const counts: Record<FilterOption, number> = {
-        all: items.length,
-        needs_audit: 0,
-        estimated: 0,
-        by_owner: 0,
-        priced: 0,
-      };
+  // Compute live financial KPIs in AED (5% UAE VAT) & Pre-Export Approval Gate counts
+  const {
+    subtotal,
+    vatAmount,
+    grandTotal,
+    totalConflicts,
+    needsAuditCount,
+    possibleDuplicateCount,
+    pendingReviewCount,
+    hasInternalPlasterWithoutPaint,
+    filterCounts,
+  } = useMemo(() => {
+    let sub = 0;
+    let conflicts = 0;
+    let needsAudit = 0;
+    let possibleDuplicates = 0;
+    let pendingReview = 0;
+    let internalPlasterQty = 0;
+    let internalPaintQty = 0;
+    const counts: Record<FilterOption, number> = {
+      all: items.length,
+      needs_review: 0,
+      needs_audit: 0,
+      estimated: 0,
+      by_owner: 0,
+      priced: 0,
+    };
 
-      for (const item of items) {
-        if (item.responsibility !== 'by_owner') {
-          sub += item.quantity * item.unitPrice;
-        }
+    for (const item of items) {
+      if (item.responsibility !== 'by_owner') {
+        sub += item.quantity * item.unitPrice;
+      }
+      const lsExempt = isLumpSumDuplicateExempt(item.unit, item.quantity);
+      if (!lsExempt) {
         conflicts += item.conflicts.length;
-        counts[item.auditStatus] = (counts[item.auditStatus] || 0) + 1;
+      }
+      counts[item.auditStatus] = (counts[item.auditStatus] || 0) + 1;
+
+      const isDup =
+        !lsExempt &&
+        Boolean(
+          item.possibleDuplicate ||
+            (item.conflicts.length > 0 && item.auditStatus === 'needs_audit')
+        );
+      if (item.auditStatus === 'needs_audit') needsAudit++;
+      if (isDup) possibleDuplicates++;
+      if (item.auditStatus === 'needs_audit' || isDup) {
+        pendingReview++;
       }
 
-      const vat = sub * 0.05;
-      return {
-        subtotal: sub,
-        vatAmount: vat,
-        grandTotal: sub + vat,
-        totalConflicts: conflicts,
-        filterCounts: counts,
-      };
-    }, [items]);
+      const descText = `${item.canonicalKey} ${item.nameAr} ${item.nameEn}`.toLowerCase();
+      if (
+        item.canonicalKey.includes('internal_plaster') ||
+        descText.includes('internal plaster') ||
+        descText.includes('لياسة داخلية') ||
+        descText.includes('لياسه داخليه') ||
+        descText.includes('بلاستر داخلي')
+      ) {
+        internalPlasterQty += item.quantity;
+      }
+      if (
+        item.canonicalKey.includes('internal_paint') ||
+        descText.includes('internal paint') ||
+        descText.includes('national emulsion') ||
+        descText.includes('دهان داخلي') ||
+        descText.includes('دهانات داخلية') ||
+        descText.includes('دهانات داخليه')
+      ) {
+        internalPaintQty += item.quantity;
+      }
+    }
+    counts.needs_review = pendingReview;
+
+    const vat = sub * 0.05;
+    return {
+      subtotal: sub,
+      vatAmount: vat,
+      grandTotal: sub + vat,
+      totalConflicts: conflicts,
+      needsAuditCount: needsAudit,
+      possibleDuplicateCount: possibleDuplicates,
+      pendingReviewCount: pendingReview,
+      hasInternalPlasterWithoutPaint:
+        internalPlasterQty > 0 && internalPaintQty === 0,
+      filterCounts: counts,
+    };
+  }, [items]);
 
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return items.filter((item) => {
-      if (activeFilter !== 'all' && item.auditStatus !== activeFilter) {
+      const isDup =
+        !isLumpSumDuplicateExempt(item.unit, item.quantity) &&
+        Boolean(
+          item.possibleDuplicate ||
+            (item.conflicts.length > 0 && item.auditStatus === 'needs_audit')
+        );
+      if (activeFilter === 'needs_review') {
+        if (item.auditStatus !== 'needs_audit' && !isDup) {
+          return false;
+        }
+      } else if (activeFilter !== 'all' && item.auditStatus !== activeFilter) {
         return false;
       }
       if (!q) return true;
@@ -338,6 +449,7 @@ export function BoqPdfPanel({
         item.code.toLowerCase().includes(q) ||
         item.nameAr.toLowerCase().includes(q) ||
         item.nameEn.toLowerCase().includes(q) ||
+        (item.dimensionFormula || '').toLowerCase().includes(q) ||
         item.sourceFile.fileName.toLowerCase().includes(q)
       );
     });
@@ -1107,7 +1219,7 @@ export function BoqPdfPanel({
     e.target.value = '';
   };
 
-  const filterKeys: FilterOption[] = [
+  const filterKeys: Array<Exclude<FilterOption, 'needs_review'>> = [
     'all',
     'needs_audit',
     'estimated',
@@ -1176,6 +1288,109 @@ export function BoqPdfPanel({
     }
   };
 
+  const previewSelectedItem = useMemo(
+    () =>
+      previewState?.itemId
+        ? items.find((it) => it.id === previewState.itemId) || null
+        : null,
+    [previewState, items]
+  );
+
+  const isPreviewPanelOpen = Boolean(
+    previewState && (previewSelectedItem || previewState.initialFileName)
+  );
+
+  const getPdfBytesByFileName = useCallback(
+    (fileName: string): Uint8Array | undefined => {
+      if (!fileName) return undefined;
+      const matchedQueue = queuedFilesRef.current.find(
+        (q) => q.fileName === fileName
+      );
+      if (matchedQueue) {
+        const mem = handlesRef.current.get(matchedQueue.id)?.rawBytes;
+        if (mem) return mem;
+      }
+      for (const h of handlesRef.current.values()) {
+        if (h.fileName === fileName) return h.rawBytes;
+      }
+      return undefined;
+    },
+    [previewAttachTick]
+  );
+
+  const handleOpenLiveLink = useCallback(
+    (itemId: string, zone: PreviewZoneFilter, mode: PreviewMode = 'pdf') => {
+      onSelectItem(itemId);
+      setPreviewState({ itemId, zone, mode });
+    },
+    [onSelectItem]
+  );
+
+  const handleJumpToBoqItem = useCallback(
+    (itemId: string, categoryId: string) => {
+      if (activeFilter !== 'all') {
+        setActiveFilter('all');
+      }
+      if (searchQuery.trim().length > 0) {
+        setSearchQuery('');
+      }
+      onSelectItem(itemId);
+      if (!expandedCategories[categoryId]) {
+        onToggleCategory(categoryId);
+      }
+      setLocalFocusKey((k) => k + 1);
+      setPreviewState((prev) =>
+        prev
+          ? { ...prev, itemId }
+          : { itemId, zone: 'all', mode: 'pdf' }
+      );
+    },
+    [activeFilter, searchQuery, expandedCategories, onSelectItem, onToggleCategory]
+  );
+
+  const handleTriggerPreviewAttachPdf = useCallback((targetFileName: string) => {
+    previewAttachFileNameRef.current = targetFileName;
+    previewAttachInputRef.current?.click();
+  }, []);
+
+  const handlePreviewAttachFileChange = async (
+    e: ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    const targetName = previewAttachFileNameRef.current;
+    e.target.value = '';
+    previewAttachFileNameRef.current = '';
+    if (!file) return;
+
+    try {
+      const handle = await validateAndLoadPdf(file);
+      const matchedQueue = queuedFilesRef.current.find(
+        (q) => q.fileName === targetName || q.fileName === handle.fileName
+      );
+      if (matchedQueue) {
+        handlesRef.current.set(matchedQueue.id, {
+          ...handle,
+          fileName: matchedQueue.fileName,
+        });
+        void saveQueuedPdfBytes(matchedQueue.id, handle.rawBytes);
+        setMissingHandleIds((prev) => ({ ...prev, [matchedQueue.id]: false }));
+      } else {
+        const keyName = targetName || handle.fileName;
+        handlesRef.current.set(`preview_${keyName}`, {
+          ...handle,
+          fileName: keyName,
+        });
+      }
+      setPreviewAttachTick((tick) => tick + 1);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : `تعذر تحميل الملف «${file.name}» للمعاينة.`;
+      setUploadErrors([msg]);
+    }
+  };
+
   return (
     <section
       aria-label={t.boq.sectionTitle}
@@ -1221,6 +1436,7 @@ export function BoqPdfPanel({
                       setPendingDuplicates([]);
                       setMissingHandleIds({});
                       setIsPausedBannerVisible(false);
+                      setPreviewState(null);
                       onClearAll();
                       setUploadErrors([]);
                       setConfirmClear(false);
@@ -1329,7 +1545,7 @@ export function BoqPdfPanel({
             <button
               type="button"
               disabled={items.length === 0}
-              onClick={() => exportBoqToExcel(items, lang, projectMetadata)}
+              onClick={() => void exportBoqToExcel(items, lang, projectMetadata)}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-semibold transition-colors cursor-pointer"
             >
               <span>{t.exports.exportExcel}</span>
@@ -1478,6 +1694,14 @@ export function BoqPdfPanel({
           type="file"
           accept="application/pdf,.pdf"
           onChange={(e) => void handleReattachFileChange(e)}
+          className="hidden"
+        />
+
+        <input
+          ref={previewAttachInputRef}
+          type="file"
+          accept="application/pdf,.pdf"
+          onChange={(e) => void handlePreviewAttachFileChange(e)}
           className="hidden"
         />
 
@@ -1767,6 +1991,26 @@ export function BoqPdfPanel({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() =>
+                          setPreviewState({
+                            itemId:
+                              previewState?.itemId ??
+                              selectedItemId ??
+                              null,
+                            initialFileName: qf.fileName,
+                            zone: previewState?.zone ?? 'all',
+                            mode: 'pdf',
+                          })
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#38BDF8]/50 bg-[#38BDF8]/10 text-[#0284C7] dark:text-[#38BDF8] hover:bg-[#38BDF8]/20 disabled:opacity-40 text-[11px] font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <FileText className="w-3 h-3 shrink-0" />
+                        <span>{t.boq.previewMeasureBtn}</span>
+                      </button>
+
                       <button
                         type="button"
                         disabled={isBusy}
@@ -2117,102 +2361,252 @@ export function BoqPdfPanel({
         )}
       </div>
 
-      {/* Filters & 16-Category Accordion Workspace */}
-      <div className="flex-1 bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden flex flex-col">
-        {/* Toolbar: 5 Status Filters + Search + Accordion Controls */}
-        <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2">
+      {/* Filters & 16-Category Accordion + Side-by-Side Live Dimension Link Panel */}
+      <div
+        className={
+          isPreviewPanelOpen
+            ? compact
+              ? 'grid grid-cols-1 gap-4 items-start flex-1'
+              : 'grid grid-cols-1 xl:grid-cols-12 gap-4 items-start flex-1'
+            : 'flex-1 flex flex-col'
+        }
+      >
+        <div
+          className={`${
+            isPreviewPanelOpen && !compact ? 'xl:col-span-7' : 'flex-1'
+          } bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden flex flex-col`}
+        >
+          {/* Pre-Export Approval Gate Banner */}
+          {items.length > 0 && (
             <div
-              role="tablist"
-              aria-label="BOQ status filters"
-              className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-[#090D16] rounded-lg"
+              className={`px-4 py-3 border-b flex flex-wrap items-center justify-between gap-3 text-xs ${
+                pendingReviewCount > 0
+                  ? 'border-amber-500/35 bg-amber-500/10 text-amber-900 dark:text-amber-200'
+                  : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+              }`}
             >
-              {filterKeys.map((fk) => {
-                const active = activeFilter === fk;
-                return (
-                  <button
-                    key={fk}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => setActiveFilter(fk)}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      active
-                        ? 'bg-white dark:bg-[#111827] text-slate-900 dark:text-white border border-slate-200 dark:border-slate-700'
-                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white border border-transparent'
-                    }`}
-                  >
-                    <span>{t.boq.filters[fk]}</span>
-                    <span
-                      dir="ltr"
-                      className="font-mono tabular-nums text-[11px] text-[#C59B4E]"
-                    >
-                      {filterCounts[fk]}
+              <div className="flex flex-wrap items-center gap-2.5">
+                {pendingReviewCount > 0 ? (
+                  <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                )}
+
+                <span className="font-bold">{t.boq.approvalGateTitle}:</span>
+
+                {pendingReviewCount > 0 ? (
+                  <>
+                    <span>{t.boq.approvalGatePendingPrefix}</span>
+                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-amber-500/40 bg-white/80 dark:bg-[#090D16] font-semibold">
+                      <span>{t.boq.approvalGateNeedsAuditLabel}:</span>
+                      <span dir="ltr" className="font-mono tabular-nums text-amber-700 dark:text-amber-300">
+                        {needsAuditCount}
+                      </span>
                     </span>
-                  </button>
-                );
-              })}
+                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-amber-500/40 bg-white/80 dark:bg-[#090D16] font-semibold">
+                      <span>{t.boq.approvalGateDuplicatesLabel}:</span>
+                      <span dir="ltr" className="font-mono tabular-nums text-amber-700 dark:text-amber-300">
+                        {possibleDuplicateCount}
+                      </span>
+                    </span>
+                  </>
+                ) : (
+                  <span className="font-medium">{t.boq.approvalGateReady}</span>
+                )}
+              </div>
+
+              {pendingReviewCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (activeFilter === 'needs_review') {
+                      setActiveFilter('all');
+                    } else {
+                      setActiveFilter('needs_review');
+                      onExpandAll(true);
+                    }
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                    activeFilter === 'needs_review'
+                      ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900'
+                      : 'bg-[#C59B4E] text-[#090D16] hover:bg-[#b58c41]'
+                  }`}
+                >
+                  {activeFilter === 'needs_review'
+                    ? t.boq.showAllFromGateBtn
+                    : `${t.boq.reviewPendingBtn} (${pendingReviewCount})`}
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Automatic Consistency Alert: Internal Plaster > 0 while Internal Paint = 0 */}
+          {items.length > 0 && hasInternalPlasterWithoutPaint && (
+            <div className="px-4 py-2.5 border-b border-red-400/40 bg-red-500/10 text-xs text-red-800 dark:text-red-200 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-semibold">
+                <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
+                <span>{t.boq.plasterWithoutPaintAlert}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setActiveFilter('all');
+                  if (!expandedCategories['07']) {
+                    onToggleCategory('07');
+                  }
+                  window.setTimeout(() => {
+                    document
+                      .getElementById('boq-category-07')
+                      ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                  }, 80);
+                }}
+                className="px-2.5 py-1 rounded-md border border-red-500/50 bg-white/80 dark:bg-[#090D16] text-red-700 dark:text-red-300 hover:bg-red-500/15 font-bold whitespace-nowrap cursor-pointer"
+              >
+                {t.boq.jumpToSection07Btn}
+              </button>
+            </div>
+          )}
+
+          {/* Toolbar: 5 Status Filters + Search + Accordion Controls */}
+          <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <div
+                role="tablist"
+                aria-label="BOQ status filters"
+                className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-[#090D16] rounded-lg"
+              >
+                {filterKeys.map((fk) => {
+                  const active = activeFilter === fk;
+                  return (
+                    <button
+                      key={fk}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setActiveFilter(fk)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        active
+                          ? 'bg-white dark:bg-[#111827] text-slate-900 dark:text-white border border-slate-200 dark:border-slate-700'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white border border-transparent'
+                      }`}
+                    >
+                      <span>{t.boq.filters[fk]}</span>
+                      <span
+                        dir="ltr"
+                        className="font-mono tabular-nums text-[11px] text-[#C59B4E]"
+                      >
+                        {filterCounts[fk]}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative w-full sm:w-56">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute start-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder={t.boq.searchPlaceholder}
+                  className="w-full ps-8 pe-3 py-1.5 text-xs bg-slate-50 dark:bg-[#090D16] border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:border-[#38BDF8]"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowEmptyCategories((prev) => !prev)}
+                className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-[#38BDF8] transition-colors whitespace-nowrap cursor-pointer"
+              >
+                {showEmptyCategories ? t.boq.hideEmptyCats : t.boq.showEmptyCats}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onExpandAll(true)}
+                title={t.boq.expandAll}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-[#C59B4E] transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <ChevronsUpDown className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">{t.boq.expandAll}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => onExpandAll(false)}
+                title={t.boq.collapseAll}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-[#C59B4E] transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <ChevronsDownUp className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">{t.boq.collapseAll}</span>
+              </button>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative w-full sm:w-56">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute start-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="search"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={t.boq.searchPlaceholder}
-                className="w-full ps-8 pe-3 py-1.5 text-xs bg-slate-50 dark:bg-[#090D16] border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:border-[#38BDF8]"
-              />
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setShowEmptyCategories((prev) => !prev)}
-              className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-[#38BDF8] transition-colors whitespace-nowrap cursor-pointer"
-            >
-              {showEmptyCategories ? t.boq.hideEmptyCats : t.boq.showEmptyCats}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onExpandAll(true)}
-              title={t.boq.expandAll}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-[#C59B4E] transition-colors whitespace-nowrap cursor-pointer"
-            >
-              <ChevronsUpDown className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">{t.boq.expandAll}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onExpandAll(false)}
-              title={t.boq.collapseAll}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-[#C59B4E] transition-colors whitespace-nowrap cursor-pointer"
-            >
-              <ChevronsDownUp className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">{t.boq.collapseAll}</span>
-            </button>
-          </div>
+          {/* 16-Category Accordion List */}
+          <BoqCategoryAccordion
+            t={t}
+            lang={lang}
+            items={filteredItems}
+            expandedCategories={expandedCategories}
+            showEmptyCategories={showEmptyCategories}
+            selectedItemId={selectedItemId}
+            focusRequestKey={focusRequestKey + localFocusKey}
+            onToggleCategory={onToggleCategory}
+            onSelectItem={onSelectItem}
+            onUpdateQuantity={onUpdateQuantity}
+            onUpdateZoneQuantity={onUpdateZoneQuantity}
+            onOpenLiveLink={handleOpenLiveLink}
+            onUpdateUnitPrice={onUpdateUnitPrice}
+            onToggleResponsibility={onToggleResponsibility}
+            onResolveAudit={onResolveAudit}
+          />
         </div>
 
-        {/* 16-Category Accordion List */}
-        <BoqCategoryAccordion
-          t={t}
-          lang={lang}
-          items={filteredItems}
-          expandedCategories={expandedCategories}
-          showEmptyCategories={showEmptyCategories}
-          selectedItemId={selectedItemId}
-          focusRequestKey={focusRequestKey}
-          onToggleCategory={onToggleCategory}
-          onSelectItem={onSelectItem}
-          onUpdateQuantity={onUpdateQuantity}
-          onUpdateUnitPrice={onUpdateUnitPrice}
-          onToggleResponsibility={onToggleResponsibility}
-          onResolveAudit={onResolveAudit}
-        />
+        {/* Bidirectional Side-by-Side Preview & Geometric Measurement Panel */}
+        {isPreviewPanelOpen && previewState && (
+          <div className={compact ? '' : 'xl:col-span-5 xl:sticky xl:top-4'}>
+            <LiveDimensionPreviewPanel
+              t={t}
+              lang={lang}
+              theme={theme}
+              items={items}
+              selectedItem={previewSelectedItem}
+              initialFileName={previewState.initialFileName}
+              activeZone={previewState.zone}
+              previewMode={previewState.mode}
+              queuedFiles={queuedFiles}
+              typologySelection={typologySelection}
+              resolvedTypology={resolvedTypology}
+              getPdfBytesByFileName={getPdfBytesByFileName}
+              onChangeZone={(zone) =>
+                setPreviewState((prev) => (prev ? { ...prev, zone } : prev))
+              }
+              onChangePreviewMode={(mode) =>
+                setPreviewState((prev) => (prev ? { ...prev, mode } : prev))
+              }
+              onClose={() => setPreviewState(null)}
+              onJumpToBoqItem={handleJumpToBoqItem}
+              onAddManualSourceBox={onAddManualSourceBox}
+              onDeleteSourceBox={onDeleteSourceBox}
+              onResolveAudit={onResolveAudit}
+              onChangeTypology={onChangeTypology}
+              onAttachPdfForFileName={handleTriggerPreviewAttachPdf}
+              onApplyPdfMeasurement={(payload) => {
+                const res = onApplyPdfMeasurement(payload);
+                if (res && res.itemId) {
+                  setPreviewState((prev) =>
+                    prev
+                      ? { ...prev, itemId: res.itemId }
+                      : { itemId: res.itemId, zone: payload.zone, mode: 'pdf' }
+                  );
+                }
+              }}
+            />
+          </div>
+        )}
       </div>
 
       {/* Session-Only Temporary Gemini API Key Modal (Shown only when requested on missing server key) */}

@@ -1,10 +1,12 @@
+import ExcelJS from 'exceljs';
 import { jsPDF } from 'jspdf';
 import JSZip from 'jszip';
-import * as XLSX from 'xlsx';
 import type { Language } from '../i18n/translations';
 import {
   BOQ_CATEGORIES,
   FINISHING_SUBSECTIONS,
+  ensureAll16SectionsPopulated,
+  isLumpSumDuplicateExempt,
   type BoqItem,
   type ProjectMetadata,
   type QueuedPdfFile,
@@ -45,14 +47,21 @@ function statusArabicLabel(item: BoqItem): string {
   if (item.responsibility === 'by_owner' || item.auditStatus === 'by_owner') {
     return 'على المالك';
   }
+  const isDup =
+    !isLumpSumDuplicateExempt(item.unit, item.quantity) &&
+    Boolean(
+      item.possibleDuplicate ||
+        (item.conflicts.length > 0 && item.auditStatus === 'needs_audit')
+    );
+  const dupSuffix = isDup ? ' (احتمال تكرار)' : '';
   switch (item.auditStatus) {
     case 'needs_audit':
-      return 'يحتاج تدقيق';
+      return `يحتاج تدقيق${dupSuffix}`;
     case 'estimated':
-      return 'تقديري';
+      return `تقديري${dupSuffix}`;
     case 'priced':
     default:
-      return 'مسعّر';
+      return `مسعّر${dupSuffix}`;
   }
 }
 
@@ -130,88 +139,167 @@ function groupCategory07ForExport(catItems: BoqItem[]): Array<{
   return groups;
 }
 
-function setFormulaCell(
-  ws: XLSX.WorkSheet,
-  colLetter: string,
-  rowOneBased: number,
-  formula: string,
-  cachedValue: number
-) {
-  const addr = `${colLetter}${rowOneBased}`;
-  ws[addr] = {
-    t: 'n',
-    f: formula,
-    v: Number(cachedValue.toFixed(2)),
-    z: '#,##0.00',
-  };
+function estimateWrappedLineCount(text: string, maxCharsPerLine: number): number {
+  if (!text) return 1;
+  const paragraphs = text.split('\n');
+  let lines = 0;
+  for (const p of paragraphs) {
+    lines += Math.max(1, Math.ceil(p.length / Math.max(8, maxCharsPerLine)));
+  }
+  return Math.max(1, lines);
 }
 
-function setNumberCell(
-  ws: XLSX.WorkSheet,
-  colLetter: string,
-  rowOneBased: number,
-  value: number
-) {
-  const addr = `${colLetter}${rowOneBased}`;
-  ws[addr] = {
-    t: 'n',
-    v: Number(value.toFixed(2)),
-    z: '#,##0.00',
-  };
-}
+const EXCEL_THIN_BORDER: Partial<ExcelJS.Borders> = {
+  top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+  left: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+  bottom: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+  right: { style: 'thin', color: { argb: 'FFCBD5E1' } },
+};
 
 /**
- * Builds the neutral Excel workbook (.xlsx) with:
+ * Builds the neutral Excel workbook (.xlsx) via ExcelJS with:
+ * - A4 Landscape orientation + RTL sheet view + wrapText on all cells
  * - Project metadata header table ONLY (Client, Consultant, Project Description, Date; no contractor company/logo)
- * - Exact 10 columns
- * - Live Excel formulas for TOTAL AMOUNT (=F*G), section subtotals (SUMIF excluding على المالك),
+ * - 12 standard columns including معادلة القياس والأبعاد and مصدر الرقم
+ * - Live Excel formulas for TOTAL AMOUNT (=F*I in col J), section subtotals (SUMIF excluding على المالك),
  *   SUB TOTAL EXCLUDING VAT (=SUM of section subtotals), VAT 5%, and GRAND TOTAL INCLUDING 5% VAT
- * - RTL sheet support
  */
-export function buildBoqExcelWorkbook(
-  items: BoqItem[],
+export async function buildBoqExcelWorkbook(
+  rawItems: BoqItem[],
   lang: Language,
   projectInfo?: ProjectMetadata
-): { workbook: XLSX.WorkBook; fileName: string } {
+): Promise<{ arrayBuffer: ArrayBuffer; fileName: string }> {
+  const items = ensureAll16SectionsPopulated(rawItems);
   const { subtotal, vat, grandTotal } = computeSummary(items);
   const meta = resolveDisplayProjectMetadata(projectInfo);
   const fileName = buildBoqFileName(projectInfo, 'xlsx', lang, meta.issueDate);
 
-  const rows: (string | number)[][] = [
-    ['BILL OF QUANTITIES (BOQ) | جدول الكميات الهندسية'],
+  const workbook = new ExcelJS.Workbook();
+  const ws = workbook.addWorksheet('BOQ', {
+    views: [{ rightToLeft: lang === 'ar' }],
+    pageSetup: {
+      orientation: 'landscape',
+      paperSize: 9,
+      fitToPage: true,
+      fitToWidth: 1,
+      fitToHeight: 0,
+    },
+  });
+
+  const colWidths = [
+    14, // A: SN
+    34, // B: DESCRIPTION (English)
+    34, // C: الوصف (عربي)
+    10, // D: UNIT
+    16, // E: P.S / P.C Rate (AED)
+    13, // F: مبنى رئيسي
+    13, // G: ملاحق
+    13, // H: سور
+    12, // I: QTY (=SUM(F:H))
+    36, // J: معادلة القياس والأبعاد
+    18, // K: مصدر الرقم
+    14, // L: RATE (AED)
+    19, // M: TOTAL AMOUNT (AED) (=I*L)
+    20, // N: الحالة
+    28, // O: رقم الصفحة المصدر
+  ];
+  ws.columns = colWidths.map((wch) => ({ width: wch }));
+
+  // Row 1: Title Banner
+  const titleRow = ws.addRow(['BILL OF QUANTITIES (BOQ) | جدول الكميات الهندسية']);
+  ws.mergeCells('A1:O1');
+  titleRow.height = 28;
+  titleRow.getCell(1).font = { bold: true, size: 13, color: { argb: 'FF0F172A' } };
+  titleRow.getCell(1).fill = {
+    type: 'pattern',
+    pattern: 'solid',
+    fgColor: { argb: 'FFF8FAFC' },
+  };
+  titleRow.getCell(1).alignment = {
+    horizontal: lang === 'ar' ? 'right' : 'left',
+    vertical: 'middle',
+    wrapText: true,
+  };
+  for (let c = 1; c <= 15; c++) {
+    titleRow.getCell(c).border = EXCEL_THIN_BORDER;
+  }
+
+  // Rows 2-5: Neutral Project Metadata Table ONLY
+  const metaRows: Array<[string, string]> = [
     ['اسم العميل', meta.clientName],
     ['اسم الاستشاري', meta.consultantName],
     ['بيان المشروع', meta.projectDescription],
     ['تاريخ الإصدار', meta.issueDate],
-    [],
-    [
-      'SN',
-      'DESCRIPTION (English)',
-      'الوصف (عربي)',
-      'UNIT',
-      'P.S / P.C Rate (AED)',
-      'QTY',
-      'RATE (AED)',
-      'TOTAL AMOUNT (AED)',
-      'الحالة',
-      'رقم الصفحة المصدر',
-    ],
   ];
+  metaRows.forEach(([label, value], idx) => {
+    const rIdx = idx + 2;
+    const row = ws.addRow([label, value]);
+    ws.mergeCells(`B${rIdx}:O${rIdx}`);
+    row.height = Math.max(22, estimateWrappedLineCount(value, 85) * 16 + 6);
+    const c1 = row.getCell(1);
+    c1.font = { bold: true, size: 10.5, color: { argb: 'FF0F172A' } };
+    c1.fill = {
+      type: 'pattern',
+      pattern: 'solid',
+      fgColor: { argb: 'FFF1F5F9' },
+    };
+    c1.alignment = {
+      horizontal: lang === 'ar' ? 'right' : 'left',
+      vertical: 'middle',
+      wrapText: true,
+    };
 
-  // Track formula placements using 1-based Excel row numbers
-  const itemFormulaRows: Array<{
-    excelRow: number;
-    isByOwner: boolean;
-    lineTotal: number;
-    hasPsRate: boolean;
-    psRate: number;
-    unitPrice: number;
-  }> = [];
+    const c2 = row.getCell(2);
+    c2.font = { bold: idx === 0, size: 10.5, color: { argb: 'FF1E293B' } };
+    c2.alignment = {
+      horizontal: idx === 3 ? 'left' : lang === 'ar' ? 'right' : 'left',
+      vertical: 'middle',
+      wrapText: true,
+    };
+    for (let c = 1; c <= 15; c++) {
+      row.getCell(c).border = EXCEL_THIN_BORDER;
+    }
+  });
+
+  // Row 6: Spacer
+  ws.addRow([]);
+
+  // Row 7: 15-Column Table Header (with 3 zones immediately before QTY)
+  const headerRow = ws.addRow([
+    'SN',
+    'DESCRIPTION (English)',
+    'الوصف (عربي)',
+    'UNIT',
+    'P.S / P.C Rate (AED)',
+    'مبنى رئيسي',
+    'ملاحق',
+    'سور',
+    'QTY',
+    'معادلة القياس والأبعاد',
+    'مصدر الرقم',
+    'RATE (AED)',
+    'TOTAL AMOUNT (AED)',
+    'الحالة',
+    'رقم الصفحة المصدر',
+  ]);
+  headerRow.height = 30;
+  headerRow.eachCell((cell) => {
+    cell.font = { bold: true, size: 10, color: { argb: 'FFFFFFFF' } };
+    cell.fill = {
+      type: 'pattern',
+      pattern: 'solid',
+      fgColor: { argb: 'FF0F172A' },
+    };
+    cell.alignment = {
+      horizontal: 'center',
+      vertical: 'middle',
+      wrapText: true,
+    };
+    cell.border = EXCEL_THIN_BORDER;
+  });
 
   const sectionSubtotals: Array<{
     excelRow: number;
-    startRow: number;
-    endRow: number;
     cachedTotal: number;
   }> = [];
 
@@ -225,8 +313,7 @@ export function buildBoqExcelWorkbook(
       0
     );
 
-    // Category heading row
-    rows.push([
+    const catRow = ws.addRow([
       cat.code,
       cat.nameEn,
       cat.nameAr,
@@ -237,41 +324,185 @@ export function buildBoqExcelWorkbook(
       '',
       '',
       '',
+      '',
+      '',
+      '',
+      '',
+      '',
     ]);
+    catRow.height = 24;
+    for (let c = 1; c <= 15; c++) {
+      const cell = catRow.getCell(c);
+      cell.font = { bold: true, size: 10.5, color: { argb: 'FF0F172A' } };
+      cell.fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: 'FFEEF2F6' },
+      };
+      cell.alignment = {
+        horizontal: c === 1 ? 'center' : c === 3 ? 'right' : 'left',
+        vertical: 'middle',
+        wrapText: true,
+      };
+      cell.border = EXCEL_THIN_BORDER;
+    }
 
-    const firstItemRowOneBased = rows.length + 1;
+    const firstItemRowOneBased = ws.rowCount + 1;
 
     const pushItemRow = (item: BoqItem, idx: number) => {
       const isByOwner = item.responsibility === 'by_owner';
       const lineTotal = isByOwner ? 0 : item.quantity * item.unitPrice;
-      rows.push([
-        item.code || `${cat.code}.${String(idx + 1).padStart(2, '0')}`,
+      const isDup =
+        !isLumpSumDuplicateExempt(item.unit, item.quantity) &&
+        Boolean(
+          item.possibleDuplicate ||
+            (item.conflicts.length > 0 && item.auditStatus === 'needs_audit')
+        );
+      const baseFormula =
+        item.dimensionFormula?.trim() ||
+        item.missingDimensionNote?.trim() ||
+        '—';
+      const formulaOut = isDup
+        ? `${baseFormula} [احتمال تكرار - راجع المرجع]`
+        : baseFormula;
+      const sourceOut = item.quantitySource || 'بُعد مكتوب';
+      const sourcePageOut = `${item.sourceFile.fileName} - ص ${item.sourceFile.pageNumber}`;
+      const sn = item.code || `${cat.code}.${String(idx + 1).padStart(2, '0')}`;
+      const unitRate = isByOwner ? 0 : Number(item.unitPrice.toFixed(2));
+      const mainQty = Number(
+        (item.zones?.mainBuilding ?? item.quantity).toFixed(3)
+      );
+      const annexQty = Number((item.zones?.annexes ?? 0).toFixed(3));
+      const boundaryQty = Number((item.zones?.boundaryWall ?? 0).toFixed(3));
+
+      const row = ws.addRow([
+        sn,
         item.nameEn,
         item.nameAr,
         item.unit,
         item.psPcRate !== null ? Number(item.psPcRate.toFixed(2)) : '',
-        item.quantity,
-        isByOwner ? 0 : Number(item.unitPrice.toFixed(2)),
-        Number(lineTotal.toFixed(2)),
+        mainQty,
+        annexQty,
+        boundaryQty,
+        null, // I: =SUM(F:H)
+        formulaOut,
+        sourceOut,
+        unitRate,
+        null, // M: =I*L
         statusArabicLabel(item),
-        `${item.sourceFile.fileName} (ص ${item.sourceFile.pageNumber})`,
+        sourcePageOut,
       ]);
-      const excelRow = rows.length;
-      itemFormulaRows.push({
-        excelRow,
-        isByOwner,
-        lineTotal,
-        hasPsRate: item.psPcRate !== null,
-        psRate: item.psPcRate ?? 0,
-        unitPrice: isByOwner ? 0 : item.unitPrice,
-      });
+
+      const excelRowNum = row.number;
+      const qtyCell = row.getCell(9);
+      qtyCell.value = {
+        formula: `SUM(F${excelRowNum}:H${excelRowNum})`,
+        result: item.quantity,
+      };
+
+      const totalCell = row.getCell(13);
+      if (isByOwner) {
+        totalCell.value = 0;
+      } else {
+        totalCell.value = {
+          formula: `I${excelRowNum}*L${excelRowNum}`,
+          result: Number(lineTotal.toFixed(2)),
+        };
+      }
+      totalCell.numFmt = '#,##0.00';
+
+      if (item.psPcRate !== null) {
+        row.getCell(5).numFmt = '#,##0.00';
+      }
+      row.getCell(12).numFmt = '#,##0.00';
+
+      const maxLines = Math.max(
+        estimateWrappedLineCount(item.nameEn, 30),
+        estimateWrappedLineCount(item.nameAr, 28),
+        estimateWrappedLineCount(formulaOut, 30),
+        estimateWrappedLineCount(sourcePageOut, 24)
+      );
+      row.height = Math.max(24, maxLines * 15 + 8);
+
+      const isNeedsAuditRow = item.auditStatus === 'needs_audit' || isDup;
+      for (let c = 1; c <= 15; c++) {
+        const cell = row.getCell(c);
+        cell.font = {
+          size: 10,
+          bold: c === 9 || c === 13,
+          color: {
+            argb:
+              c === 11 && sourceOut === 'غير مكتمل'
+                ? 'FFDC2626'
+                : 'FF0F172A',
+          },
+        };
+        if (isNeedsAuditRow) {
+          cell.fill = {
+            type: 'pattern',
+            pattern: 'solid',
+            fgColor: { argb: 'FFFFFBEB' },
+          };
+        }
+        cell.alignment = {
+          horizontal:
+            c === 1 || c === 4 || c === 11 || c === 14
+              ? 'center'
+              : c === 5 ||
+                  c === 6 ||
+                  c === 7 ||
+                  c === 8 ||
+                  c === 9 ||
+                  c === 12 ||
+                  c === 13
+                ? 'right'
+                : c === 3 || c === 10
+                  ? 'right'
+                  : 'left',
+          vertical: 'middle',
+          wrapText: true,
+        };
+        cell.border = EXCEL_THIN_BORDER;
+      }
     };
 
     if (cat.id === '07') {
       const subGroups = groupCategory07ForExport(catItems);
       for (const sg of subGroups) {
         if (sg.label) {
-          rows.push(['', sg.label, '', '', '', '', '', '', '', '']);
+          const subRow = ws.addRow([
+            '',
+            sg.label,
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+            '',
+          ]);
+          subRow.height = 22;
+          for (let c = 1; c <= 15; c++) {
+            const cell = subRow.getCell(c);
+            cell.font = { bold: true, size: 10, color: { argb: 'FF0284C7' } };
+            cell.fill = {
+              type: 'pattern',
+              pattern: 'solid',
+              fgColor: { argb: 'FFF8FAFC' },
+            };
+            cell.alignment = {
+              horizontal: 'left',
+              vertical: 'middle',
+              wrapText: true,
+            };
+            cell.border = EXCEL_THIN_BORDER;
+          }
         }
         sg.rows.forEach((item, idx) => pushItemRow(item, idx));
       }
@@ -279,9 +510,8 @@ export function buildBoqExcelWorkbook(
       catItems.forEach((item, idx) => pushItemRow(item, idx));
     }
 
-    const lastItemRowOneBased = rows.length;
-
-    rows.push([
+    const lastItemRowOneBased = ws.rowCount;
+    const secSubRow = ws.addRow([
       '',
       `Section ${cat.code} Subtotal`,
       `إجمالي القسم ${cat.code}`,
@@ -289,20 +519,52 @@ export function buildBoqExcelWorkbook(
       '',
       '',
       '',
-      Number(catSubtotal.toFixed(2)),
+      '',
+      '',
+      '',
+      '',
+      '',
+      null,
       '',
       '',
     ]);
+    secSubRow.height = 24;
+    const secSubTotalCell = secSubRow.getCell(13);
+    secSubTotalCell.value = {
+      formula: `SUMIF(N${firstItemRowOneBased}:N${lastItemRowOneBased},"<>على المالك",M${firstItemRowOneBased}:M${lastItemRowOneBased})`,
+      result: Number(catSubtotal.toFixed(2)),
+    };
+    secSubTotalCell.numFmt = '#,##0.00';
+
+    for (let c = 1; c <= 15; c++) {
+      const cell = secSubRow.getCell(c);
+      cell.font = {
+        bold: true,
+        size: 10,
+        color: { argb: c === 13 ? 'FF9A732B' : 'FF334155' },
+      };
+      cell.fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: 'FFF8FAFC' },
+      };
+      cell.alignment = {
+        horizontal: c === 13 ? 'right' : c === 3 ? 'right' : 'left',
+        vertical: 'middle',
+        wrapText: true,
+      };
+      cell.border = EXCEL_THIN_BORDER;
+    }
+
     sectionSubtotals.push({
-      excelRow: rows.length,
-      startRow: firstItemRowOneBased,
-      endRow: lastItemRowOneBased,
+      excelRow: secSubRow.number,
       cachedTotal: catSubtotal,
     });
   }
 
-  rows.push([]);
-  rows.push([
+  ws.addRow([]);
+
+  const subtotalRow = ws.addRow([
     '',
     'SUB TOTAL EXCLUDING VAT',
     'المجموع الفرعي قبل الضريبة',
@@ -310,13 +572,27 @@ export function buildBoqExcelWorkbook(
     '',
     '',
     '',
-    Number(subtotal.toFixed(2)),
+    '',
+    '',
+    '',
+    '',
+    '',
+    null,
     '',
     '',
   ]);
-  const subtotalExcelRow = rows.length;
+  subtotalRow.height = 24;
+  const subtotalFormula =
+    sectionSubtotals.length > 0
+      ? `SUM(${sectionSubtotals.map((s) => `M${s.excelRow}`).join(',')})`
+      : '0';
+  subtotalRow.getCell(13).value = {
+    formula: subtotalFormula,
+    result: Number(subtotal.toFixed(2)),
+  };
+  subtotalRow.getCell(13).numFmt = '#,##0.00';
 
-  rows.push([
+  const vatRow = ws.addRow([
     '',
     'VAT 5%',
     'ضريبة القيمة المضافة 5%',
@@ -324,13 +600,23 @@ export function buildBoqExcelWorkbook(
     '',
     '',
     '',
-    Number(vat.toFixed(2)),
+    '',
+    '',
+    '',
+    '',
+    '',
+    null,
     '',
     '',
   ]);
-  const vatExcelRow = rows.length;
+  vatRow.height = 24;
+  vatRow.getCell(13).value = {
+    formula: `M${subtotalRow.number}*0.05`,
+    result: Number(vat.toFixed(2)),
+  };
+  vatRow.getCell(13).numFmt = '#,##0.00';
 
-  rows.push([
+  const grandRow = ws.addRow([
     '',
     'GRAND TOTAL INCLUDING 5% VAT',
     'الإجمالي النهائي شامل ضريبة 5%',
@@ -338,96 +624,66 @@ export function buildBoqExcelWorkbook(
     '',
     '',
     '',
-    Number(grandTotal.toFixed(2)),
+    '',
+    '',
+    '',
+    '',
+    '',
+    null,
     '',
     '',
   ]);
-  const grandTotalExcelRow = rows.length;
+  grandRow.height = 26;
+  grandRow.getCell(13).value = {
+    formula: `M${subtotalRow.number}+M${vatRow.number}`,
+    result: Number(grandTotal.toFixed(2)),
+  };
+  grandRow.getCell(13).numFmt = '#,##0.00';
 
-  const ws = XLSX.utils.aoa_to_sheet(rows);
-
-  // Inject live Excel formulas into TOTAL AMOUNT (H), Section Subtotals, and VAT Summary
-  for (const rowMeta of itemFormulaRows) {
-    if (rowMeta.hasPsRate) {
-      setNumberCell(ws, 'E', rowMeta.excelRow, rowMeta.psRate);
+  [
+    { row: subtotalRow, bg: 'FFF8FAFC', valColor: 'FF0F172A' },
+    { row: vatRow, bg: 'FFF0F9FF', valColor: 'FF0284C7' },
+    { row: grandRow, bg: 'FFFEF3C7', valColor: 'FF9A732B' },
+  ].forEach(({ row, bg, valColor }) => {
+    for (let c = 1; c <= 15; c++) {
+      const cell = row.getCell(c);
+      cell.font = {
+        bold: true,
+        size: 10.5,
+        color: { argb: c === 13 ? valColor : 'FF0F172A' },
+      };
+      cell.fill = {
+        type: 'pattern',
+        pattern: 'solid',
+        fgColor: { argb: bg },
+      };
+      cell.alignment = {
+        horizontal: c === 13 ? 'right' : c === 3 ? 'right' : 'left',
+        vertical: 'middle',
+        wrapText: true,
+      };
+      cell.border = EXCEL_THIN_BORDER;
     }
-    setNumberCell(ws, 'G', rowMeta.excelRow, rowMeta.unitPrice);
-    if (rowMeta.isByOwner) {
-      setNumberCell(ws, 'H', rowMeta.excelRow, 0);
-    } else {
-      setFormulaCell(
-        ws,
-        'H',
-        rowMeta.excelRow,
-        `F${rowMeta.excelRow}*G${rowMeta.excelRow}`,
-        rowMeta.lineTotal
-      );
-    }
-  }
+  });
 
-  for (const sec of sectionSubtotals) {
-    setFormulaCell(
-      ws,
-      'H',
-      sec.excelRow,
-      `SUMIF(I${sec.startRow}:I${sec.endRow},"<>على المالك",H${sec.startRow}:H${sec.endRow})`,
-      sec.cachedTotal
-    );
-  }
-
-  const subtotalFormula =
-    sectionSubtotals.length > 0
-      ? `SUM(${sectionSubtotals.map((s) => `H${s.excelRow}`).join(',')})`
-      : '0';
-  setFormulaCell(ws, 'H', subtotalExcelRow, subtotalFormula, subtotal);
-  setFormulaCell(ws, 'H', vatExcelRow, `H${subtotalExcelRow}*0.05`, vat);
-  setFormulaCell(
-    ws,
-    'H',
-    grandTotalExcelRow,
-    `H${subtotalExcelRow}+H${vatExcelRow}`,
-    grandTotal
-  );
-
-  ws['!merges'] = [
-    { s: { r: 0, c: 0 }, e: { r: 0, c: 9 } },
-    { s: { r: 1, c: 1 }, e: { r: 1, c: 9 } },
-    { s: { r: 2, c: 1 }, e: { r: 2, c: 9 } },
-    { s: { r: 3, c: 1 }, e: { r: 3, c: 9 } },
-    { s: { r: 4, c: 1 }, e: { r: 4, c: 9 } },
-  ];
-
-  ws['!cols'] = [
-    { wch: 16 },
-    { wch: 42 },
-    { wch: 38 },
-    { wch: 10 },
-    { wch: 18 },
-    { wch: 11 },
-    { wch: 14 },
-    { wch: 20 },
-    { wch: 14 },
-    { wch: 24 },
-  ];
-  ws['!views'] = [{ rightToLeft: lang === 'ar' }];
-
-  const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, ws, 'BOQ');
-
-  return { workbook, fileName };
+  const buffer = (await workbook.xlsx.writeBuffer()) as ArrayBuffer;
+  return { arrayBuffer: buffer, fileName };
 }
 
-export function exportBoqToExcel(
+export async function exportBoqToExcel(
   items: BoqItem[],
   lang: Language,
   projectInfo?: ProjectMetadata
-): string {
-  const { workbook, fileName } = buildBoqExcelWorkbook(
+): Promise<string> {
+  const { arrayBuffer, fileName } = await buildBoqExcelWorkbook(
     items,
     lang,
     projectInfo
   );
-  XLSX.writeFile(workbook, fileName);
+  const xlsxBlob = new Blob([arrayBuffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  downloadBlobDirectly(xlsxBlob, fileName);
   return fileName;
 }
 
@@ -463,16 +719,12 @@ export async function saveBoqToClientDirectory(options: {
 }): Promise<SaveToClientFolderResult> {
   const { items, lang, projectInfo, queuedFiles = [], getInMemoryPdfBytes } =
     options;
-  const { workbook, fileName } = buildBoqExcelWorkbook(
+  const { arrayBuffer, fileName } = await buildBoqExcelWorkbook(
     items,
     lang,
     projectInfo
   );
-  const arrayOut = XLSX.write(workbook, {
-    bookType: 'xlsx',
-    type: 'array',
-  }) as ArrayBuffer;
-  const xlsxBlob = new Blob([arrayOut], {
+  const xlsxBlob = new Blob([arrayBuffer], {
     type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   });
 
@@ -726,14 +978,63 @@ function truncateText(
   return `${trimmed}...`;
 }
 
+function wrapCanvasText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number
+): string[] {
+  const raw = (text || '').trim();
+  if (!raw) return ['—'];
+  const lines: string[] = [];
+  for (const para of raw.split('\n')) {
+    const words = para.split(/\s+/).filter(Boolean);
+    if (words.length === 0) {
+      lines.push('');
+      continue;
+    }
+    let current = '';
+    for (const word of words) {
+      const candidate = current ? `${current} ${word}` : word;
+      if (ctx.measureText(candidate).width <= maxWidth) {
+        current = candidate;
+      } else {
+        if (current) {
+          lines.push(current);
+          current = '';
+        }
+        // Break overly long unbroken tokens (such as long PDF filenames) cleanly without clipping
+        if (ctx.measureText(word).width <= maxWidth) {
+          current = word;
+        } else {
+          let chunk = '';
+          for (const ch of word) {
+            const nextChunk = chunk + ch;
+            if (ctx.measureText(nextChunk).width > maxWidth && chunk) {
+              lines.push(chunk);
+              chunk = ch;
+            } else {
+              chunk = nextChunk;
+            }
+          }
+          current = chunk;
+        }
+      }
+    }
+    if (current) {
+      lines.push(current);
+    }
+  }
+  return lines.length > 0 ? lines : ['—'];
+}
+
 /**
  * Exports a clean neutral bilingual Arabic/English BOQ PDF report (A4 Landscape)
  * with the 4-row Project Metadata header table (Client, Consultant, Project Description, Issue Date),
- * exact 10 columns, 16 standard sections, section subtotals, and 5% VAT totals,
- * with no company name, logo, or contact block.
+ * all 12 columns with full wrapText (zero filename/formula truncation), 16 standard sections,
+ * section subtotals, and 5% VAT totals.
  */
 export async function exportBoqToPdf(
-  items: BoqItem[],
+  rawItems: BoqItem[],
   projectInfo?: ProjectMetadata,
   lang: Language = 'ar'
 ): Promise<void> {
@@ -741,6 +1042,7 @@ export async function exportBoqToPdf(
     await document.fonts.ready;
   }
 
+  const items = ensureAll16SectionsPopulated(rawItems);
   const { subtotal, vat, grandTotal } = computeSummary(items);
   const meta = resolveDisplayProjectMetadata(projectInfo);
   const pdfFileName = buildBoqFileName(
@@ -809,7 +1111,6 @@ export async function exportBoqToPdf(
       const labelColW = 220;
 
       for (const row of infoRows) {
-        // Right-aligned RTL label cell + value cell
         ctx.fillStyle = '#F1F5F9';
         ctx.fillRect(pageW - margin - labelColW, nextY, labelColW, rowH);
         ctx.fillStyle = '#FFFFFF';
@@ -847,18 +1148,20 @@ export async function exportBoqToPdf(
     return nextY;
   };
 
-  // Column X offsets across contentW (1662px)
+  // Column X offsets across contentW (1662px) for 12 columns
   const col = {
-    sn: margin + 10,
-    descEn: margin + 84,
-    descAr: margin + 455,
-    unit: margin + 845,
-    psRate: margin + 960,
-    qty: margin + 1065,
-    rate: margin + 1190,
-    total: margin + 1345,
-    status: margin + 1445,
-    source: pageW - margin - 10,
+    sn: margin + 6,
+    descEn: margin + 74,
+    descAr: margin + 332,
+    unit: margin + 608,
+    psRate: margin + 706,
+    qty: margin + 776,
+    formula: margin + 788,
+    sourceType: margin + 1094,
+    rate: margin + 1212,
+    total: margin + 1344,
+    status: margin + 1418,
+    source: pageW - margin - 6,
   };
 
   const drawTableHeader = (ctx: CanvasRenderingContext2D, y: number) => {
@@ -866,26 +1169,35 @@ export async function exportBoqToPdf(
     ctx.fillRect(margin, y, contentW, 38);
 
     ctx.fillStyle = '#F8FAFC';
-    ctx.font = 'bold 12px "IBM Plex Sans Arabic", "Plus Jakarta Sans", sans-serif';
+    ctx.font = 'bold 11px "IBM Plex Sans Arabic", "Plus Jakarta Sans", sans-serif';
     ctx.direction = 'ltr';
 
     ctx.textAlign = 'left';
     ctx.fillText('SN', col.sn, y + 24);
-    ctx.fillText('DESCRIPTION (English)', col.descEn, y + 24);
+    ctx.fillText('DESCRIPTION (En)', col.descEn, y + 24);
 
     ctx.direction = 'rtl';
     ctx.textAlign = 'right';
-    ctx.fillText('الوصف (عربي)', col.descAr + 315, y + 24);
+    ctx.fillText('الوصف (عربي)', col.descAr + 242, y + 24);
 
     ctx.direction = 'ltr';
     ctx.textAlign = 'center';
     ctx.fillText('UNIT', col.unit, y + 24);
 
     ctx.textAlign = 'right';
-    ctx.fillText('P.S / P.C (AED)', col.psRate, y + 24);
+    ctx.fillText('P.S/P.C', col.psRate, y + 24);
     ctx.fillText('QTY', col.qty, y + 24);
-    ctx.fillText('RATE (AED)', col.rate, y + 24);
-    ctx.fillText('TOTAL AMOUNT', col.total, y + 24);
+
+    ctx.direction = 'rtl';
+    ctx.textAlign = 'right';
+    ctx.fillText('معادلة القياس والأبعاد', col.formula + 242, y + 24);
+    ctx.textAlign = 'center';
+    ctx.fillText('مصدر الرقم', col.sourceType, y + 24);
+
+    ctx.direction = 'ltr';
+    ctx.textAlign = 'right';
+    ctx.fillText('RATE', col.rate, y + 24);
+    ctx.fillText('TOTAL', col.total, y + 24);
 
     ctx.direction = 'rtl';
     ctx.textAlign = 'center';
@@ -912,16 +1224,55 @@ export async function exportBoqToPdf(
   };
 
   const drawItemRow = (item: BoqItem, idx: number, catCode: string) => {
-    const rowH = 34;
+    const isByOwner = item.responsibility === 'by_owner';
+    const lineTotal = isByOwner ? 0 : item.quantity * item.unitPrice;
+    const sn = item.code || `${catCode}.${String(idx + 1).padStart(2, '0')}`;
+    const isDup =
+      !isLumpSumDuplicateExempt(item.unit, item.quantity) &&
+      Boolean(
+        item.possibleDuplicate ||
+          (item.conflicts.length > 0 && item.auditStatus === 'needs_audit')
+      );
+    const baseFormula =
+      item.dimensionFormula?.trim() ||
+      item.missingDimensionNote?.trim() ||
+      '—';
+    const formulaText = isDup
+      ? `${baseFormula} [احتمال تكرار - راجع المرجع]`
+      : baseFormula;
+    const sourceText = item.quantitySource || 'بُعد مكتوب';
+    const sourcePageText = `${item.sourceFile.fileName} - ص ${item.sourceFile.pageNumber}`;
+
+    ctx.font = '500 10.5px "Plus Jakarta Sans", sans-serif';
+    const enLines = wrapCanvasText(ctx, item.nameEn, 246);
+
+    ctx.font = '500 10.5px "IBM Plex Sans Arabic", sans-serif';
+    const arLines = wrapCanvasText(ctx, item.nameAr, 240);
+
+    ctx.font = '500 10px "JetBrains Mono", "IBM Plex Sans Arabic", sans-serif';
+    const formulaLines = wrapCanvasText(ctx, formulaText, 240);
+    const sourceLines = wrapCanvasText(ctx, sourcePageText, 165);
+
+    ctx.font = '600 10px "IBM Plex Sans Arabic", sans-serif';
+    const statusLines = wrapCanvasText(ctx, statusArabicLabel(item), 112);
+
+    const maxLines = Math.max(
+      enLines.length,
+      arLines.length,
+      formulaLines.length,
+      sourceLines.length,
+      statusLines.length,
+      1
+    );
+    const lineH = 14.5;
+    const rowH = Math.max(32, maxLines * lineH + 12);
+
     if (y + rowH > maxY) {
       pushAndStartNewPage();
     }
 
-    const isByOwner = item.responsibility === 'by_owner';
-    const lineTotal = isByOwner ? 0 : item.quantity * item.unitPrice;
-    const sn = item.code || `${catCode}.${String(idx + 1).padStart(2, '0')}`;
-
-    ctx.fillStyle = '#FFFFFF';
+    ctx.fillStyle =
+      item.auditStatus === 'needs_audit' || isDup ? '#FFFBEB' : '#FFFFFF';
     ctx.fillRect(margin, y, contentW, rowH);
     ctx.strokeStyle = '#E2E8F0';
     ctx.beginPath();
@@ -933,26 +1284,30 @@ export async function exportBoqToPdf(
     ctx.fillStyle = '#334155';
     ctx.direction = 'ltr';
     ctx.textAlign = 'left';
-    ctx.font = '600 12px "JetBrains Mono", monospace';
-    ctx.fillText(truncateText(ctx, sn, 66), col.sn, y + 22);
+    ctx.font = '600 11px "JetBrains Mono", monospace';
+    ctx.fillText(sn, col.sn, y + 19);
 
-    // 2. DESCRIPTION (English)
+    // 2. DESCRIPTION (English - wrapped)
     ctx.fillStyle = '#0F172A';
-    ctx.font = '500 12px "Plus Jakarta Sans", sans-serif';
-    ctx.fillText(truncateText(ctx, item.nameEn, 355), col.descEn, y + 22);
+    ctx.font = '500 10.5px "Plus Jakarta Sans", sans-serif';
+    enLines.forEach((ln, lIdx) => {
+      ctx.fillText(ln, col.descEn, y + 18 + lIdx * lineH);
+    });
 
-    // 3. الوصف (عربي)
+    // 3. الوصف (عربي - wrapped)
     ctx.direction = 'rtl';
     ctx.textAlign = 'right';
-    ctx.font = '500 12px "IBM Plex Sans Arabic", sans-serif';
-    ctx.fillText(truncateText(ctx, item.nameAr, 310), col.descAr + 315, y + 22);
+    ctx.font = '500 10.5px "IBM Plex Sans Arabic", sans-serif';
+    arLines.forEach((ln, lIdx) => {
+      ctx.fillText(ln, col.descAr + 242, y + 18 + lIdx * lineH);
+    });
 
     // 4. UNIT
     ctx.direction = 'ltr';
     ctx.textAlign = 'center';
     ctx.fillStyle = '#334155';
-    ctx.font = '500 12px "JetBrains Mono", monospace';
-    ctx.fillText(item.unit, col.unit, y + 22);
+    ctx.font = '500 10.5px "JetBrains Mono", monospace';
+    ctx.fillText(item.unit, col.unit, y + 19);
 
     // 5. P.S / P.C Rate (AED)
     ctx.textAlign = 'right';
@@ -960,42 +1315,68 @@ export async function exportBoqToPdf(
     ctx.fillText(
       item.psPcRate !== null ? fmt(item.psPcRate) : '—',
       col.psRate,
-      y + 22
+      y + 19
     );
 
     // 6. QTY
     ctx.fillStyle = '#0F172A';
-    ctx.fillText(String(item.quantity), col.qty, y + 22);
+    ctx.fillText(String(item.quantity), col.qty, y + 19);
 
-    // 7. RATE (AED)
-    ctx.fillText(isByOwner ? '0.00' : fmt(item.unitPrice), col.rate, y + 22);
-
-    // 8. TOTAL AMOUNT (AED)
-    ctx.font = 'bold 12px "JetBrains Mono", monospace';
-    ctx.fillStyle = isByOwner ? '#64748B' : '#0F172A';
-    ctx.fillText(fmt(lineTotal), col.total, y + 22);
-
-    // 9. الحالة
+    // 7. معادلة القياس والأبعاد (wrapped)
     ctx.direction = 'rtl';
-    ctx.textAlign = 'center';
-    ctx.font = '600 12px "IBM Plex Sans Arabic", sans-serif';
-    ctx.fillStyle = isByOwner ? '#64748B' : '#047857';
-    ctx.fillText(statusArabicLabel(item), col.status, y + 22);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = sourceText === 'غير مكتمل' ? '#DC2626' : '#334155';
+    ctx.font = '500 10px "JetBrains Mono", "IBM Plex Sans Arabic", sans-serif';
+    formulaLines.forEach((ln, lIdx) => {
+      ctx.fillText(ln, col.formula + 242, y + 18 + lIdx * lineH);
+    });
 
-    // 10. رقم الصفحة المصدر
+    // 8. مصدر الرقم
+    ctx.textAlign = 'center';
+    ctx.font = '600 10px "IBM Plex Sans Arabic", sans-serif';
+    ctx.fillStyle =
+      sourceText === 'جدول صريح'
+        ? '#047857'
+        : sourceText === 'بند مقطوع قياسي'
+          ? '#9A732B'
+          : sourceText === 'غير مكتمل'
+            ? '#DC2626'
+            : '#0284C7';
+    ctx.fillText(sourceText, col.sourceType, y + 19);
+
+    // 9. RATE (AED)
     ctx.direction = 'ltr';
     ctx.textAlign = 'right';
-    ctx.fillStyle = '#475569';
-    ctx.font = '500 11px "JetBrains Mono", "IBM Plex Sans Arabic", sans-serif';
-    ctx.fillText(
-      truncateText(
-        ctx,
-        `${item.sourceFile.fileName} (p.${item.sourceFile.pageNumber})`,
-        155
-      ),
-      col.source,
-      y + 22
-    );
+    ctx.fillStyle = '#0F172A';
+    ctx.font = '500 10.5px "JetBrains Mono", monospace';
+    ctx.fillText(isByOwner ? '0.00' : fmt(item.unitPrice), col.rate, y + 19);
+
+    // 10. TOTAL AMOUNT (AED)
+    ctx.font = 'bold 10.5px "JetBrains Mono", monospace';
+    ctx.fillStyle = isByOwner ? '#64748B' : '#0F172A';
+    ctx.fillText(fmt(lineTotal), col.total, y + 19);
+
+    // 11. الحالة (wrapped)
+    ctx.direction = 'rtl';
+    ctx.textAlign = 'center';
+    ctx.font = '600 10px "IBM Plex Sans Arabic", sans-serif';
+    ctx.fillStyle = isByOwner
+      ? '#64748B'
+      : item.auditStatus === 'needs_audit'
+        ? '#B45309'
+        : '#047857';
+    statusLines.forEach((ln, lIdx) => {
+      ctx.fillText(ln, col.status, y + 18 + lIdx * lineH);
+    });
+
+    // 12. رقم الصفحة المصدر (كامل مع التفاف النص بدون قص)
+    ctx.direction = 'ltr';
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#0284C7';
+    ctx.font = '600 10px "JetBrains Mono", "IBM Plex Sans Arabic", sans-serif';
+    sourceLines.forEach((ln, lIdx) => {
+      ctx.fillText(ln, col.source, y + 18 + lIdx * lineH);
+    });
 
     y += rowH;
   };

@@ -76,6 +76,8 @@ export interface TranslationBundle {
     colUnit: string;
     colPsPc: string;
     colQty: string;
+    colDimensionFormula: string;
+    colQuantitySource: string;
     colUnitPrice: string;
     colTotal: string;
     colStatusToggle: string;
@@ -95,9 +97,19 @@ export interface TranslationBundle {
     sourceLabel: string;
     pageLabel: string;
     conflictAlertTitle: string;
+    possibleDuplicateBadge: string;
     confirmAuditBtn: string;
     itemsUnit: string;
     conflictsUnit: string;
+    approvalGateTitle: string;
+    approvalGatePendingPrefix: string;
+    approvalGateNeedsAuditLabel: string;
+    approvalGateDuplicatesLabel: string;
+    approvalGateReady: string;
+    reviewPendingBtn: string;
+    showAllFromGateBtn: string;
+    plasterWithoutPaintAlert: string;
+    jumpToSection07Btn: string;
     progressLabelPrefix: string;
     progressPageOf: string;
     progressSplitting: string;
@@ -146,6 +158,70 @@ export interface TranslationBundle {
     tempKeySaveBtn: string;
     tempKeyClearBtn: string;
     tempKeyCloseBtn: string;
+    zones: {
+      mainBuilding: string;
+      annexes: string;
+      boundaryWall: string;
+      allZones: string;
+      expandZonesHint: string;
+    };
+    liveLink: {
+      panelTitle: string;
+      tabPdf: string;
+      tabBim: string;
+      closePanel: string;
+      needsAuditBadge: string;
+      drawHint: string;
+      drawActiveLabel: string;
+      toggleDrawBtn: string;
+      cancelDrawBtn: string;
+      clearManualBoxesBtn: string;
+      noPdfBufferedTitle: string;
+      noPdfBufferedDesc: string;
+      reattachForPreviewBtn: string;
+      detectedPagesTitle: string;
+      primarySourceTag: string;
+      viewPageBtn: string;
+      boxTooltipPrefix: string;
+      pageLoading: string;
+    };
+    previewMeasureBtn: string;
+    measure: {
+      toolbarTitle: string;
+      vectorBadge: string;
+      scannedBadge: string;
+      calibrateBtn: string;
+      addDetailScaleBtn: string;
+      mainScaleLabel: string;
+      detailDefaultPrefix: string;
+      uncalibratedHint: string;
+      knownLengthLabel: string;
+      scaleLabelInput: string;
+      saveScaleBtn: string;
+      toolSelect: string;
+      toolPolyline: string;
+      toolPolygon: string;
+      toolDeductOpening: string;
+      toolCount: string;
+      factorLabel: string;
+      undoPointBtn: string;
+      clearDraftMeasureBtn: string;
+      finishShapeBtn: string;
+      snapOnToggle: string;
+      targetItemLabel: string;
+      searchCatalogPlaceholder: string;
+      targetZoneLabel: string;
+      applyToBoqBtn: string;
+      grossAreaLabel: string;
+      openingsDeductedLabel: string;
+      netAreaLabel: string;
+      resultLabel: string;
+      noScaleYetWarning: string;
+      polylineHint: string;
+      polygonHint: string;
+      openingHint: string;
+      countHint: string;
+    };
   };
   bim: {
     sectionTitle: string;
@@ -190,6 +266,7 @@ export interface TranslationBundle {
     costLegendMid: string;
     costLegendLow: string;
     costLegendOwner: string;
+    showAllLayersBtn: string;
   };
 }
 
@@ -270,6 +347,8 @@ export const TRANSLATIONS: Record<Language, TranslationBundle> = {
       colUnit: 'UNIT',
       colPsPc: 'P.S / P.C Rate (AED)',
       colQty: 'QTY',
+      colDimensionFormula: 'معادلة القياس والأبعاد',
+      colQuantitySource: 'مصدر الرقم',
       colUnitPrice: 'RATE (AED)',
       colTotal: 'TOTAL AMOUNT (AED)',
       colStatusToggle: 'الحالة',
@@ -289,9 +368,20 @@ export const TRANSLATIONS: Record<Language, TranslationBundle> = {
       sourceLabel: 'المصدر:',
       pageLabel: 'ص',
       conflictAlertTitle: 'تنبيه تعارض بين اللوحات (تم منع التكرار)',
+      possibleDuplicateBadge: 'احتمال تكرار - راجع المرجع',
       confirmAuditBtn: 'اعتماد الكمية',
       itemsUnit: 'بند',
       conflictsUnit: 'تعارض',
+      approvalGateTitle: 'بوابة الاعتماد قبل التصدير',
+      approvalGatePendingPrefix: 'توجد بنود تتطلب مراجعة أو تدقيقاً قبل التصدير الرسمي:',
+      approvalGateNeedsAuditLabel: 'يحتاج تدقيق',
+      approvalGateDuplicatesLabel: 'احتمال تكرار - راجع المرجع',
+      approvalGateReady: 'جميع البنود مدققة ومعتمدة وجاهزة للتصدير الرسمي.',
+      reviewPendingBtn: 'تصفية البنود المعلقة للمراجعة',
+      showAllFromGateBtn: 'عرض جميع البنود',
+      plasterWithoutPaintAlert:
+        'تنبيه اكتمال التشطيبات: وُجدت «لياسة داخلية» بكمية أكبر من 0 بينما «الدهان الداخلي» يساوي 0 — يرجى مراجعة القسم 07.1.',
+      jumpToSection07Btn: 'مراجعة القسم 07',
       progressLabelPrefix: 'جاري تحليل',
       progressPageOf: 'صفحة',
       progressSplitting: 'جاري التحقق من سلامة الملف وتقسيم الصفحات...',
@@ -344,6 +434,70 @@ export const TRANSLATIONS: Record<Language, TranslationBundle> = {
       tempKeySaveBtn: 'حفظ للجلسة الحالية',
       tempKeyClearBtn: 'مسح المفتاح المؤقت',
       tempKeyCloseBtn: 'إغلاق',
+      zones: {
+        mainBuilding: 'مبنى رئيسي',
+        annexes: 'ملاحق',
+        boundaryWall: 'سور',
+        allZones: 'كافة المناطق',
+        expandZonesHint: 'تفصيل المناطق الثلاث',
+      },
+      liveLink: {
+        panelTitle: 'معاينة الربط البصري ثنائي الاتجاه',
+        tabPdf: 'مخطط PDF',
+        tabBim: 'نموذج 3D BIM',
+        closePanel: 'إغلاق المعاينة',
+        needsAuditBadge: 'يحتاج تدقيق — حدد الموقع يدوياً',
+        drawHint: 'اسحب بالمؤشر فوق اللوحة لرسم مربع تحديد جديد للمنطقة النشطة ويُحفظ تلقائياً.',
+        drawActiveLabel: 'وضع التحديد اليدوي نشط',
+        toggleDrawBtn: 'رسم مربع تحديد يدوي',
+        cancelDrawBtn: 'إلغاء الرسم',
+        clearManualBoxesBtn: 'مسح التحديدات اليدوية',
+        noPdfBufferedTitle: 'ملف PDF المصدر غير محمّل في الذاكرة',
+        noPdfBufferedDesc: 'أرفق ملف المخطط لعرض الصفحة وتفعيل التحديد التفاعلي على اللوحة.',
+        reattachForPreviewBtn: 'إرفاق ملف PDF للمعاينة',
+        detectedPagesTitle: 'الصفحات المرصودة لهذا البند',
+        primarySourceTag: 'المصدر الرئيسي',
+        viewPageBtn: 'عرض الصفحة',
+        boxTooltipPrefix: 'اضغط للانتقال للبند:',
+        pageLoading: 'جارٍ تحميل صفحة المخطط...',
+      },
+      previewMeasureBtn: 'معاينة وقياس',
+      measure: {
+        toolbarTitle: 'محرك القياس الهندسي',
+        vectorBadge: 'Vector · التقاط زوايا مفعّل',
+        scannedBadge: 'Scanned · قياس حر',
+        calibrateBtn: 'معايرة المقياس',
+        addDetailScaleBtn: '+ مقياس تفصيلة',
+        mainScaleLabel: 'المقياس الرئيسي',
+        detailDefaultPrefix: 'تفصيلة',
+        uncalibratedHint: 'انقر نقطتين فوق بُعد معروف على اللوحة ثم أدخل طوله الحقيقي (بالمتر)',
+        knownLengthLabel: 'الطول الحقيقي (م)',
+        scaleLabelInput: 'اسم التفصيلة (اختياري)',
+        saveScaleBtn: 'اعتماد المقياس',
+        toolSelect: 'صندوق / عرض',
+        toolPolyline: 'طول L.M.',
+        toolPolygon: 'مساحة m²',
+        toolDeductOpening: 'خصم فتحة',
+        toolCount: 'عدّ نقاط No.',
+        factorLabel: 'ارتفاع / سُمك / عمق (م)',
+        undoPointBtn: 'تراجع نقطة',
+        clearDraftMeasureBtn: 'مسح الرسم',
+        finishShapeBtn: 'إنهاء الشكل',
+        snapOnToggle: 'التقاط الزوايا',
+        targetItemLabel: 'ربط بالبند (الكتالوج الـ 67)',
+        searchCatalogPlaceholder: 'ابحث في البنود الـ 67...',
+        targetZoneLabel: 'المنطقة',
+        applyToBoqBtn: 'ربط وإضافة للبند والمنطقة',
+        grossAreaLabel: 'إجمالي',
+        openingsDeductedLabel: 'خصم فتحات',
+        netAreaLabel: 'صافي',
+        resultLabel: 'الناتج المحسوب',
+        noScaleYetWarning: 'قم بمعايرة المقياس أولاً ليتم حساب الطول أو المساحة بالمتر بدقة',
+        polylineHint: 'انقر على الزوايا لرسم مسار متعدد النقاط ثم اضغط «إنهاء الشكل»',
+        polygonHint: 'انقر زوايا المضلع (3 نقاط فأكثر) ثم خصم الفتحات أو الربط بالبند',
+        openingHint: 'انقر زوايا الفتحة المراد خصمها داخل المضلع (3 نقاط فأكثر) ثم «إنهاء الشكل»',
+        countHint: 'انقر فوق كل عنصر في المخطط لتسجيل العدّ تلقائياً (1، 2، 3...)',
+      },
     },
     bim: {
       sectionTitle: 'منصة العرض الهندسي التفاعلي (3D / 4D / 5D BIM)',
@@ -395,6 +549,7 @@ export const TRANSLATIONS: Record<Language, TranslationBundle> = {
       costLegendMid: 'كلفة متوسطة',
       costLegendLow: 'كلفة قياسية',
       costLegendOwner: 'على المالك',
+      showAllLayersBtn: 'إظهار الكل',
     },
   },
   en: {
@@ -473,6 +628,8 @@ export const TRANSLATIONS: Record<Language, TranslationBundle> = {
       colUnit: 'UNIT',
       colPsPc: 'P.S / P.C Rate (AED)',
       colQty: 'QTY',
+      colDimensionFormula: 'Measurement Formula & Dims',
+      colQuantitySource: 'Data Source',
       colUnitPrice: 'RATE (AED)',
       colTotal: 'TOTAL AMOUNT (AED)',
       colStatusToggle: 'Status',
@@ -492,9 +649,20 @@ export const TRANSLATIONS: Record<Language, TranslationBundle> = {
       sourceLabel: 'Source:',
       pageLabel: 'p.',
       conflictAlertTitle: 'Cross-Sheet Overlap Alert (Duplicate Prevented)',
+      possibleDuplicateBadge: 'Possible Duplicate - Review Ref',
       confirmAuditBtn: 'Confirm Qty',
       itemsUnit: 'items',
       conflictsUnit: 'conflicts',
+      approvalGateTitle: 'Pre-Export Approval Gate',
+      approvalGatePendingPrefix: 'Items requiring dimension audit or duplicate review before export:',
+      approvalGateNeedsAuditLabel: 'Needs Audit',
+      approvalGateDuplicatesLabel: 'Possible Duplicates',
+      approvalGateReady: 'All BOQ items are verified and approved for official export.',
+      reviewPendingBtn: 'Filter Pending Review',
+      showAllFromGateBtn: 'Show All Items',
+      plasterWithoutPaintAlert:
+        'Finishing Alert: "Internal Plaster" quantity is > 0 while "Internal Paint" is 0 — please review Section 07.1.',
+      jumpToSection07Btn: 'Review Section 07',
       progressLabelPrefix: 'Analyzing',
       progressPageOf: 'Page',
       progressSplitting: 'Validating PDF and splitting pages locally...',
@@ -547,6 +715,70 @@ export const TRANSLATIONS: Record<Language, TranslationBundle> = {
       tempKeySaveBtn: 'Save for Session',
       tempKeyClearBtn: 'Clear Key',
       tempKeyCloseBtn: 'Close',
+      zones: {
+        mainBuilding: 'Main Building',
+        annexes: 'Annexes',
+        boundaryWall: 'Boundary Wall',
+        allZones: 'All Zones',
+        expandZonesHint: '3-Zone Breakdown',
+      },
+      liveLink: {
+        panelTitle: 'Bidirectional Live Dimension Link',
+        tabPdf: 'PDF Sheet',
+        tabBim: '3D BIM Model',
+        closePanel: 'Close Preview',
+        needsAuditBadge: 'Needs Audit — Draw Manual Box',
+        drawHint: 'Drag over the sheet to draw a bounding box linked to the selected zone (saved locally).',
+        drawActiveLabel: 'Manual Box Draw Active',
+        toggleDrawBtn: 'Draw Bounding Box',
+        cancelDrawBtn: 'Cancel Draw',
+        clearManualBoxesBtn: 'Clear Manual Boxes',
+        noPdfBufferedTitle: 'Source PDF Buffer Not Loaded',
+        noPdfBufferedDesc: 'Re-attach the drawing PDF to render the sheet and inspect highlighted zones.',
+        reattachForPreviewBtn: 'Attach PDF for Preview',
+        detectedPagesTitle: 'Detected Pages for This Item',
+        primarySourceTag: 'Primary Source',
+        viewPageBtn: 'View Sheet',
+        boxTooltipPrefix: 'Jump to BOQ item:',
+        pageLoading: 'Rendering PDF sheet...',
+      },
+      previewMeasureBtn: 'Preview & Measure',
+      measure: {
+        toolbarTitle: 'Geometric PDF Take-Off',
+        vectorBadge: 'Vector · Snap Active',
+        scannedBadge: 'Scanned · Free Click',
+        calibrateBtn: 'Calibrate Scale',
+        addDetailScaleBtn: '+ Detail Scale',
+        mainScaleLabel: 'Main Sheet Scale',
+        detailDefaultPrefix: 'Detail',
+        uncalibratedHint: 'Click 2 points across a known dimension, then enter its real length (m)',
+        knownLengthLabel: 'Real Length (m)',
+        scaleLabelInput: 'Detail Name (optional)',
+        saveScaleBtn: 'Save Scale',
+        toolSelect: 'Select / Box',
+        toolPolyline: 'Length L.M.',
+        toolPolygon: 'Area m²',
+        toolDeductOpening: 'Deduct Opening',
+        toolCount: 'Count No.',
+        factorLabel: 'Height / Thick / Depth (m)',
+        undoPointBtn: 'Undo Pt',
+        clearDraftMeasureBtn: 'Clear',
+        finishShapeBtn: 'Finish Shape',
+        snapOnToggle: 'Vector Snap',
+        targetItemLabel: 'Target BOQ Item (67 Catalog)',
+        searchCatalogPlaceholder: 'Search 67 catalog items...',
+        targetZoneLabel: 'Zone',
+        applyToBoqBtn: 'Add to BOQ & Zone',
+        grossAreaLabel: 'Gross',
+        openingsDeductedLabel: 'Openings',
+        netAreaLabel: 'Net',
+        resultLabel: 'Measured Result',
+        noScaleYetWarning: 'Calibrate sheet scale first to compute meters / m²',
+        polylineHint: 'Click vertices to trace multi-point length, then click Finish Shape',
+        polygonHint: 'Click boundary vertices (3+), optionally deduct openings, then apply',
+        openingHint: 'Click cutout vertices (3+) inside the polygon, then click Finish Shape',
+        countHint: 'Click each element symbol on the sheet to tally count (1, 2, 3...)',
+      },
     },
     bim: {
       sectionTitle: 'Interactive 3D / 4D / 5D BIM Viewport',
@@ -598,6 +830,7 @@ export const TRANSLATIONS: Record<Language, TranslationBundle> = {
       costLegendMid: 'Medium Cost',
       costLegendLow: 'Standard Cost',
       costLegendOwner: 'By Owner',
+      showAllLayersBtn: 'Show All',
     },
   },
 };

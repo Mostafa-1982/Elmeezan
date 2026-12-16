@@ -1,5 +1,18 @@
 import * as THREE from 'three';
+import { normalizeSnCode } from '../data/referenceCatalog';
 import type { BoqItem, ProjectTypology } from '../types/boq';
+
+export type BimLayerGroup =
+  | 'footings'
+  | 'neck_columns'
+  | 'tie_beams'
+  | 'ground_floor'
+  | 'columns'
+  | 'beams'
+  | 'slabs_parapet'
+  | 'masonry'
+  | 'boundary_gates'
+  | 'other';
 
 export interface BimMeshMetadata {
   boqItemId: string;
@@ -13,12 +26,77 @@ export interface BimMeshMetadata {
   responsibility: 'priced' | 'by_owner';
   phase: number;
   baseColorHex: number;
+  baseOpacity: number;
+  layerGroup: BimLayerGroup;
 }
 
 export interface GeneratedBimScene {
   group: THREE.Group;
   interactiveMeshes: THREE.Mesh[];
   dispose: () => void;
+}
+
+export function resolveSnBimLayerGroup(
+  code?: string,
+  canonicalKey?: string
+): BimLayerGroup {
+  const sn = normalizeSnCode(code);
+  const key = (canonicalKey || '').toLowerCase();
+
+  // Exact SN mapping requested for Live Dimension Link -> 3D BIM Layer Isolation
+  if (
+    sn === '4.2' ||
+    sn === '4.3' ||
+    key === '04_pcc_footings' ||
+    key === '04_rcc_footings'
+  ) {
+    return 'footings';
+  }
+  if (sn === '4.5' || key === '04_neck_columns') {
+    return 'neck_columns';
+  }
+  if (sn === '4.6' || key === '04_tie_beams') {
+    return 'tie_beams';
+  }
+  if (sn === '4.9' || key === '04_brc_ground_floor') {
+    return 'ground_floor';
+  }
+  if (sn === '5.1' || key === '05_columns') {
+    return 'columns';
+  }
+  if (sn === '5.2' || key === '05_beams') {
+    return 'beams';
+  }
+  if (
+    sn === '5.3' ||
+    sn === '5.4' ||
+    key === '05_slabs' ||
+    key === '05_parapet_wall'
+  ) {
+    return 'slabs_parapet';
+  }
+  if (
+    sn === '6.1' ||
+    sn === '6.2' ||
+    sn === '6.3' ||
+    sn === '6.4' ||
+    key.startsWith('06_')
+  ) {
+    return 'masonry';
+  }
+  if (
+    sn === '16.6' ||
+    sn === '16.7' ||
+    sn === '16.8' ||
+    key === '16_compound_boundary_wall' ||
+    key === '16_passenger_gate' ||
+    key === '16_main_gate' ||
+    key === 'shared_boundary_wall'
+  ) {
+    return 'boundary_gates';
+  }
+
+  return 'other';
 }
 
 export function getPhaseForCategory(categoryId: string): number {
@@ -105,6 +183,25 @@ export function buildDynamicBimModel(
     return null;
   };
 
+  const findByLayerOrSn = (
+    targetLayer: BimLayerGroup,
+    snList: string[],
+    keywords: string[],
+    fallbackCats: string[]
+  ): BoqItem | null => {
+    for (const item of activeItems) {
+      if (snList.includes(normalizeSnCode(item.code))) return item;
+    }
+    for (const item of activeItems) {
+      if (resolveSnBimLayerGroup(item.code, item.canonicalKey) === targetLayer) {
+        return item;
+      }
+    }
+    const kwMatch = findByKeyword(keywords);
+    if (kwMatch) return kwMatch;
+    return pickItem(...fallbackCats);
+  };
+
   const trackGeo = <T extends THREE.BufferGeometry>(g: T): T => {
     geometries.push(g);
     return g;
@@ -129,11 +226,16 @@ export function buildDynamicBimModel(
     mesh: THREE.Mesh,
     item: BoqItem,
     baseColorHex: number,
-    phaseOverride?: number
+    phaseOverride?: number,
+    layerOverride?: BimLayerGroup
   ) => {
     const phase = phaseOverride ?? getPhaseForCategory(item.categoryId);
     const lineTotal =
       item.responsibility === 'by_owner' ? 0 : item.quantity * item.unitPrice;
+    const mat = mesh.material as THREE.MeshStandardMaterial;
+    const baseOpacity = mat?.opacity ?? 1;
+    const layerGroup =
+      layerOverride ?? resolveSnBimLayerGroup(item.code, item.canonicalKey);
     const meta: BimMeshMetadata = {
       boqItemId: item.id,
       categoryId: item.categoryId,
@@ -146,6 +248,8 @@ export function buildDynamicBimModel(
       responsibility: item.responsibility,
       phase,
       baseColorHex,
+      baseOpacity,
+      layerGroup,
     };
     mesh.userData = meta;
     mesh.castShadow = !isSoftwareGl;
@@ -176,23 +280,23 @@ export function buildDynamicBimModel(
       const northBeam = new THREE.Mesh(northGeo, tbMat.clone());
       materials.push(northBeam.material);
       northBeam.position.set(0, tbHeight / 2, -halfD);
-      registerMesh(northBeam, tieBeamItem, tbColor, 1);
+      registerMesh(northBeam, tieBeamItem, tbColor, 1, 'tie_beams');
 
       const southBeam = new THREE.Mesh(northGeo, tbMat.clone());
       materials.push(southBeam.material);
       southBeam.position.set(0, tbHeight / 2, halfD);
-      registerMesh(southBeam, tieBeamItem, tbColor, 1);
+      registerMesh(southBeam, tieBeamItem, tbColor, 1, 'tie_beams');
 
       const sideGeo = trackGeo(new THREE.BoxGeometry(tbThick, tbHeight, halfD * 2));
       const westBeam = new THREE.Mesh(sideGeo, tbMat.clone());
       materials.push(westBeam.material);
       westBeam.position.set(-halfW, tbHeight / 2, 0);
-      registerMesh(westBeam, tieBeamItem, tbColor, 1);
+      registerMesh(westBeam, tieBeamItem, tbColor, 1, 'tie_beams');
 
       const eastBeam = new THREE.Mesh(sideGeo, tbMat.clone());
       materials.push(eastBeam.material);
       eastBeam.position.set(halfW, tbHeight / 2, 0);
-      registerMesh(eastBeam, tieBeamItem, tbColor, 1);
+      registerMesh(eastBeam, tieBeamItem, tbColor, 1, 'tie_beams');
     }
 
     // 2. Perimeter Boundary Wall with Gate Opening & Corner Pilasters (Phase 5)
@@ -208,30 +312,30 @@ export function buildDynamicBimModel(
       const backMat = createTrackedMat(wallColor, { roughness: 0.78, metalness: 0.05 });
       const backWall = new THREE.Mesh(backGeo, backMat);
       backWall.position.set(0, baseY + wallH / 2, -halfD);
-      registerMesh(backWall, wallItem, wallColor, 5);
+      registerMesh(backWall, wallItem, wallColor, 5, 'boundary_gates');
 
       const sideGeo = trackGeo(new THREE.BoxGeometry(wallThick, wallH, halfD * 2));
       const westMat = createTrackedMat(wallColor, { roughness: 0.78, metalness: 0.05 });
       const westWall = new THREE.Mesh(sideGeo, westMat);
       westWall.position.set(-halfW, baseY + wallH / 2, 0);
-      registerMesh(westWall, wallItem, wallColor, 5);
+      registerMesh(westWall, wallItem, wallColor, 5, 'boundary_gates');
 
       const eastMat = createTrackedMat(wallColor, { roughness: 0.78, metalness: 0.05 });
       const eastWall = new THREE.Mesh(sideGeo, eastMat);
       eastWall.position.set(halfW, baseY + wallH / 2, 0);
-      registerMesh(eastWall, wallItem, wallColor, 5);
+      registerMesh(eastWall, wallItem, wallColor, 5, 'boundary_gates');
 
       if (frontSegLen > 0.5) {
         const frontGeo = trackGeo(new THREE.BoxGeometry(frontSegLen, wallH, wallThick));
         const frontLeftMat = createTrackedMat(wallColor, { roughness: 0.78, metalness: 0.05 });
         const frontLeft = new THREE.Mesh(frontGeo, frontLeftMat);
         frontLeft.position.set(-halfW + frontSegLen / 2, baseY + wallH / 2, halfD);
-        registerMesh(frontLeft, wallItem, wallColor, 5);
+        registerMesh(frontLeft, wallItem, wallColor, 5, 'boundary_gates');
 
         const frontRightMat = createTrackedMat(wallColor, { roughness: 0.78, metalness: 0.05 });
         const frontRight = new THREE.Mesh(frontGeo, frontRightMat);
         frontRight.position.set(halfW - frontSegLen / 2, baseY + wallH / 2, halfD);
-        registerMesh(frontRight, wallItem, wallColor, 5);
+        registerMesh(frontRight, wallItem, wallColor, 5, 'boundary_gates');
       }
 
       // Corner & Gate Pilasters
@@ -250,18 +354,18 @@ export function buildDynamicBimModel(
         const pilMat = createTrackedMat(pilColor, { roughness: 0.65, metalness: 0.12 });
         const pil = new THREE.Mesh(pilGeo, pilMat);
         pil.position.set(px, baseY + (wallH + 0.35) / 2, pz);
-        registerMesh(pil, wallItem, pilColor, 5);
+        registerMesh(pil, wallItem, pilColor, 5, 'boundary_gates');
       });
     }
 
-    // 3. Main Perimeter Gate (البوابة الرئيسية)
+    // 3. Main & Passenger Perimeter Gates (البوابات)
     if (gateItem) {
       const gateColor = 0xc59b4e;
       const gateGeo = trackGeo(new THREE.BoxGeometry(3.9, 2.35, 0.12));
       const gateMat = createTrackedMat(gateColor, { roughness: 0.3, metalness: 0.8 });
       const gateMesh = new THREE.Mesh(gateGeo, gateMat);
       gateMesh.position.set(0, 1.35, halfD);
-      registerMesh(gateMesh, gateItem, gateColor, 5);
+      registerMesh(gateMesh, gateItem, gateColor, 5, 'boundary_gates');
     }
 
     // 4. Inspection Manholes (المناهيل) along perimeter trench
@@ -304,13 +408,11 @@ export function buildDynamicBimModel(
 
   if (typology === 'boundary_only') {
     const wallItem =
-      findByKeyword(['سور', 'boundary', 'fence', 'perimeter', 'compound']) ||
-      pickItem('16', '06');
+      findByLayerOrSn('boundary_gates', ['16.6'], ['سور', 'boundary', 'fence', 'perimeter', 'compound'], ['16', '06']);
     const tieBeamItem =
-      findByKeyword(['شداد', 'tie beam', 'ground beam', 'أساس', 'خرسانة']) ||
-      pickItem('04', '02');
+      findByLayerOrSn('tie_beams', ['4.6'], ['شداد', 'tie beam', 'ground beam', 'أساس', 'خرسانة'], ['04', '02']);
     const gateItem =
-      findByKeyword(['بواب', 'gate']) || pickItem('16', '09', '10');
+      findByLayerOrSn('boundary_gates', ['16.7', '16.8'], ['بواب', 'gate'], ['16', '09', '10']);
     const manholeItem =
       findByKeyword(['منهول', 'مناهيل', 'manhole']) || pickItem('13');
     const hasantakItem =
@@ -328,7 +430,6 @@ export function buildDynamicBimModel(
       lightItem
     );
 
-    // Optional small corner guard/annex room ONLY if masonry + interior finish items exist
     const annexWall = findByKeyword(['ملحق', 'غرفة حارس', 'annex', 'guard']);
     if (annexWall) {
       const annexColor = 0x94a3b8;
@@ -336,26 +437,27 @@ export function buildDynamicBimModel(
       const annexMat = createTrackedMat(annexColor, { roughness: 0.72, metalness: 0.1 });
       const annex = new THREE.Mesh(annexGeo, annexMat);
       annex.position.set(-9.5, 1.4, -6.7);
-      registerMesh(annex, annexWall, annexColor, 3);
+      registerMesh(annex, annexWall, annexColor, 3, 'masonry');
     }
   } else if (typology === 'warehouse') {
     const earthItem = pickItem('02', '01', '03');
     const steelOrConcreteItem =
       findByKeyword(['steel', 'portal', 'truss', 'جمالون', 'هيكل معدني']) ||
-      pickItem('05', '04');
-    const concreteSlabItem = pickItem('04', '05', '02');
-    const claddingItem = pickItem('06', '07', '08');
+      findByLayerOrSn('columns', ['5.1'], ['column', 'عمود'], ['05', '04']);
+    const concreteSlabItem = findByLayerOrSn('ground_floor', ['4.9'], ['brc', 'ground floor slab', 'أرضية'], ['04', '05', '02']);
+    const claddingItem = findByLayerOrSn('masonry', ['6.1', '6.2', '6.3', '6.4'], ['block', 'طابوق'], ['06', '07', '08']);
     const loadingDoorItem =
       findByKeyword(['loading', 'roller', 'شتر', 'تحميل', 'أبواب', 'door']) ||
       pickItem('09', '10');
     const mepItem = pickItem('15', '11', '13', '12', '14');
     const hasantakItem =
       findByKeyword(['حصنتك', 'hasantak', 'fire', 'smoke']) || pickItem('16');
-    const wallItem = findByKeyword(['سور', 'boundary', 'fence', 'compound']);
+    const wallItem = findByLayerOrSn('boundary_gates', ['16.6'], ['سور', 'boundary', 'fence', 'compound'], []);
+    const gateItem = findByLayerOrSn('boundary_gates', ['16.7', '16.8'], ['بواب', 'gate'], []);
     const manholeItem = findByKeyword(['منهول', 'مناهيل', 'manhole']);
 
-    const baySpan = 12; // X width
-    const bayCount = 4; // Z length bays
+    const baySpan = 12;
+    const bayCount = 4;
     const baySpacing = 4.2;
     const totalLength = bayCount * baySpacing;
     const eaveHeight = 6.2;
@@ -371,14 +473,13 @@ export function buildDynamicBimModel(
       const slabMat = createTrackedMat(slabColor, { roughness: 0.85, metalness: 0.1 });
       const slab = new THREE.Mesh(slabGeo, slabMat);
       slab.position.set(0, 0.175, 0);
-      registerMesh(slab, slabTarget, slabColor, earthItem ? 1 : 2);
+      registerMesh(slab, slabTarget, slabColor, earthItem ? 1 : 2, 'ground_floor');
     }
 
     // 2. Wide-Span Steel Portal Frames & Pitched Roof Trusses (Phase 2)
     if (steelOrConcreteItem) {
       const steelColor = 0xc59b4e;
       const frameShape = new THREE.Shape();
-      // Portal frame silhouette in XY plane
       const hw = baySpan / 2;
       const flange = 0.35;
       frameShape.moveTo(-hw, 0.35);
@@ -409,10 +510,9 @@ export function buildDynamicBimModel(
         });
         const frame = new THREE.Mesh(portalGeo, mat);
         frame.position.set(0, 0, z);
-        registerMesh(frame, steelOrConcreteItem, steelColor, 2);
+        registerMesh(frame, steelOrConcreteItem, steelColor, 2, 'columns');
       }
 
-      // Roof Purlins
       const purlinGeo = trackGeo(
         new THREE.BoxGeometry(0.14, 0.14, totalLength + 0.4)
       );
@@ -422,7 +522,7 @@ export function buildDynamicBimModel(
         const pMat = createTrackedMat(0x38bdf8, { roughness: 0.35, metalness: 0.7 });
         const purlin = new THREE.Mesh(purlinGeo, pMat);
         purlin.position.set(px, slopeY + 0.08, 0);
-        registerMesh(purlin, steelOrConcreteItem, 0x38bdf8, 2);
+        registerMesh(purlin, steelOrConcreteItem, 0x38bdf8, 2, 'beams');
       });
     }
 
@@ -440,7 +540,7 @@ export function buildDynamicBimModel(
         });
         const sideWall = new THREE.Mesh(sideWallGeo, wMat);
         sideWall.position.set(wx, 0.35 + (eaveHeight - 0.35) / 2, 0);
-        registerMesh(sideWall, claddingItem, wallColor, 3);
+        registerMesh(sideWall, claddingItem, wallColor, 3, 'masonry');
       });
 
       const backWallGeo = trackGeo(
@@ -453,7 +553,7 @@ export function buildDynamicBimModel(
       });
       const backWall = new THREE.Mesh(backWallGeo, bMat);
       backWall.position.set(0, 0.35 + (eaveHeight - 0.35) / 2, -totalLength / 2);
-      registerMesh(backWall, claddingItem, wallColor, 3);
+      registerMesh(backWall, claddingItem, wallColor, 3, 'masonry');
     }
 
     // 4. High-Bay Loading Doors (Phase 3)
@@ -485,31 +585,88 @@ export function buildDynamicBimModel(
     }
 
     // 6. Optional Perimeter Fence / HASANTAK / Manholes if in BOQ
-    if (wallItem || hasantakItem || manholeItem) {
+    if (wallItem || gateItem || hasantakItem || manholeItem) {
       renderPerimeterBoundary(
         10.5,
         12.5,
         wallItem,
         null,
-        null,
+        gateItem,
         manholeItem,
         hasantakItem,
         null
       );
     }
   } else {
-    // VILLA TYPOLOGY: Rooms, Concrete Columns, Slabs, Windows & Doors, MEP, External Boundary
-    const earthItem = pickItem('02', '01', '04');
-    const concreteItem = pickItem('05', '04');
-    const masonryItem = pickItem('06');
+    // VILLA TYPOLOGY: Distinct Structural Layers (4.2/4.3 Footings, 4.5 Neck Columns,
+    // 4.6 Tie Beams, 4.9 Ground Slab, 5.1 Columns, 5.2 Beams, 5.3/5.4 Slabs & Parapet,
+    // 6.1..6.4 Masonry, 16.6..16.8 Boundary & Gates)
+    const footingsItem = findByLayerOrSn(
+      'footings',
+      ['4.2', '4.3'],
+      ['footing', 'قواعد'],
+      ['04', '02']
+    );
+    const neckColumnsItem = findByLayerOrSn(
+      'neck_columns',
+      ['4.5'],
+      ['neck column', 'رقاب الأعمدة'],
+      ['04']
+    );
+    const tieBeamsItem = findByLayerOrSn(
+      'tie_beams',
+      ['4.6'],
+      ['tie beam', 'جسور أرضية', 'شداد'],
+      ['04']
+    );
+    const groundFloorItem = findByLayerOrSn(
+      'ground_floor',
+      ['4.9'],
+      ['brc', 'ground floor', 'أرضية الدور الأرضي'],
+      ['04', '02']
+    );
+    const columnsItem = findByLayerOrSn(
+      'columns',
+      ['5.1'],
+      ['column', 'أعمدة'],
+      ['05', '04']
+    );
+    const beamsItem = findByLayerOrSn(
+      'beams',
+      ['5.2'],
+      ['beam', 'كمر', 'جسور'],
+      ['05']
+    );
+    const slabsParapetItem = findByLayerOrSn(
+      'slabs_parapet',
+      ['5.3', '5.4'],
+      ['slab', 'parapet', 'أسقف', 'دروة'],
+      ['05']
+    );
+    const masonryItem = findByLayerOrSn(
+      'masonry',
+      ['6.1', '6.2', '6.3', '6.4'],
+      ['block', 'lintel', 'طابوق', 'عتب'],
+      ['06']
+    );
     const waterproofItem = pickItem('08');
     const finishItem = pickItem('07', '10');
     const openingsItem = pickItem('09', '10');
     const mepItem = pickItem('15', '11', '13', '12', '14');
     const elevatorItem = findByKeyword(['elevator', 'lift', 'مصعد']);
     const poolItem = findByKeyword(['pool', 'مسبح', 'interlock', 'إنترلوك']);
-    const wallItem = findByKeyword(['سور', 'boundary', 'fence', 'compound']);
-    const gateItem = findByKeyword(['بواب', 'gate']);
+    const wallItem = findByLayerOrSn(
+      'boundary_gates',
+      ['16.6'],
+      ['سور', 'boundary', 'fence', 'compound'],
+      []
+    );
+    const gateItem = findByLayerOrSn(
+      'boundary_gates',
+      ['16.7', '16.8'],
+      ['بواب', 'gate'],
+      []
+    );
     const manholeItem = findByKeyword(['منهول', 'مناهيل', 'manhole']);
     const hasantakItem = findByKeyword(['حصنتك', 'hasantak', 'fire', 'smoke']);
 
@@ -517,27 +674,84 @@ export function buildDynamicBimModel(
     const villaD = 8.4;
     const floorH = 3.2;
     const hasTwoFloors =
-      (concreteItem && concreteItem.quantity >= 80) ||
+      (columnsItem && columnsItem.quantity >= 30) ||
+      (slabsParapetItem && slabsParapetItem.quantity >= 60) ||
       (masonryItem && masonryItem.quantity >= 220) ||
       Boolean(elevatorItem);
 
-    // 1. Foundation / Earthworks Plinth (Phase 1)
-    if (earthItem) {
-      const fColor = 0x475569;
-      const fGeo = trackGeo(new THREE.BoxGeometry(villaW + 0.8, 0.32, villaD + 0.8));
-      const fMat = createTrackedMat(fColor, { roughness: 0.88, metalness: 0.06 });
-      const plinth = new THREE.Mesh(fGeo, fMat);
-      plinth.position.set(0, 0.16, 0);
-      registerMesh(plinth, earthItem, fColor, 1);
+    const xs = [-villaW / 2 + 0.35, 0, villaW / 2 - 0.35];
+    const zs = [-villaD / 2 + 0.35, 0, villaD / 2 - 0.35];
+
+    // 1. Substructure Footings (4.2 & 4.3)
+    if (footingsItem) {
+      const fColor = 0x64748b;
+      const padGeo = trackGeo(new THREE.BoxGeometry(1.5, 0.32, 1.5));
+      xs.forEach((cx) => {
+        zs.forEach((cz) => {
+          const padMat = createTrackedMat(fColor, {
+            roughness: 0.88,
+            metalness: 0.08,
+          });
+          const pad = new THREE.Mesh(padGeo, padMat);
+          pad.position.set(cx, 0.16, cz);
+          registerMesh(pad, footingsItem, fColor, 1, 'footings');
+        });
+      });
     }
 
-    // 2. Concrete Columns & Structural Slabs (Phase 2)
-    if (concreteItem) {
+    // 2. Neck Columns (4.5)
+    if (neckColumnsItem) {
+      const ncColor = 0x94a3b8;
+      const ncGeo = trackGeo(new THREE.BoxGeometry(0.38, 0.42, 0.38));
+      xs.forEach((cx) => {
+        zs.forEach((cz) => {
+          const ncMat = createTrackedMat(ncColor, {
+            roughness: 0.72,
+            metalness: 0.18,
+          });
+          const nc = new THREE.Mesh(ncGeo, ncMat);
+          nc.position.set(cx, 0.32 + 0.21, cz);
+          registerMesh(nc, neckColumnsItem, ncColor, 1, 'neck_columns');
+        });
+      });
+    }
+
+    // 3. Substructure Tie Beams (4.6)
+    if (tieBeamsItem) {
+      const tbColor = 0x38bdf8;
+      const tbXGeo = trackGeo(new THREE.BoxGeometry(villaW - 0.4, 0.28, 0.26));
+      const tbZGeo = trackGeo(new THREE.BoxGeometry(0.26, 0.28, villaD - 0.4));
+      zs.forEach((cz) => {
+        const m = createTrackedMat(tbColor, { roughness: 0.68, metalness: 0.15 });
+        const beam = new THREE.Mesh(tbXGeo, m);
+        beam.position.set(0, 0.62, cz);
+        registerMesh(beam, tieBeamsItem, tbColor, 1, 'tie_beams');
+      });
+      xs.forEach((cx) => {
+        const m = createTrackedMat(tbColor, { roughness: 0.68, metalness: 0.15 });
+        const beam = new THREE.Mesh(tbZGeo, m);
+        beam.position.set(cx, 0.62, 0);
+        registerMesh(beam, tieBeamsItem, tbColor, 1, 'tie_beams');
+      });
+    }
+
+    // 4. Ground Floor Slab BRC (4.9)
+    if (groundFloorItem) {
+      const gfColor = 0x475569;
+      const gfGeo = trackGeo(new THREE.BoxGeometry(villaW + 0.4, 0.16, villaD + 0.4));
+      const gfMat = createTrackedMat(gfColor, { roughness: 0.85, metalness: 0.06 });
+      const gf = new THREE.Mesh(gfGeo, gfMat);
+      gf.position.set(0, 0.78, 0);
+      registerMesh(gf, groundFloorItem, gfColor, 1, 'ground_floor');
+    }
+
+    const baseElevation = 0.86;
+
+    // 5. Superstructure Columns (5.1)
+    if (columnsItem) {
       const colColor = 0xc59b4e;
       const totalH = hasTwoFloors ? floorH * 2 : floorH;
       const colGeo = trackGeo(new THREE.BoxGeometry(0.32, totalH, 0.32));
-      const xs = [-villaW / 2 + 0.3, 0, villaW / 2 - 0.3];
-      const zs = [-villaD / 2 + 0.3, 0, villaD / 2 - 0.3];
       xs.forEach((cx) => {
         zs.forEach((cz) => {
           const cMat = createTrackedMat(colColor, {
@@ -545,34 +759,82 @@ export function buildDynamicBimModel(
             metalness: 0.82,
           });
           const col = new THREE.Mesh(colGeo, cMat);
-          col.position.set(cx, 0.32 + totalH / 2, cz);
-          registerMesh(col, concreteItem, colColor, 2);
+          col.position.set(cx, baseElevation + totalH / 2, cz);
+          registerMesh(col, columnsItem, colColor, 2, 'columns');
         });
       });
+    }
 
-      // Floor 1 Slab
+    // 6. Superstructure Beams (5.2)
+    if (beamsItem) {
+      const beamColor = 0x94a3b8;
+      const beamXGeo = trackGeo(new THREE.BoxGeometry(villaW - 0.3, 0.34, 0.24));
+      const beamZGeo = trackGeo(new THREE.BoxGeometry(0.24, 0.34, villaD - 0.3));
+      const beamLevels = hasTwoFloors
+        ? [baseElevation + floorH - 0.18, baseElevation + floorH * 2 - 0.18]
+        : [baseElevation + floorH - 0.18];
+
+      beamLevels.forEach((by) => {
+        [-villaD / 2 + 0.35, villaD / 2 - 0.35].forEach((bz) => {
+          const bm = createTrackedMat(beamColor, { roughness: 0.55, metalness: 0.25 });
+          const mesh = new THREE.Mesh(beamXGeo, bm);
+          mesh.position.set(0, by, bz);
+          registerMesh(mesh, beamsItem, beamColor, 2, 'beams');
+        });
+        [-villaW / 2 + 0.35, villaW / 2 - 0.35].forEach((bx) => {
+          const bm = createTrackedMat(beamColor, { roughness: 0.55, metalness: 0.25 });
+          const mesh = new THREE.Mesh(beamZGeo, bm);
+          mesh.position.set(bx, by, 0);
+          registerMesh(mesh, beamsItem, beamColor, 2, 'beams');
+        });
+      });
+    }
+
+    // 7. Superstructure Slabs & Parapet (5.3 & 5.4)
+    if (slabsParapetItem) {
       const slabGeo = trackGeo(new THREE.BoxGeometry(villaW + 0.3, 0.24, villaD + 0.3));
       const s1Mat = createTrackedMat(0x64748b, { roughness: 0.72, metalness: 0.15 });
       const slab1 = new THREE.Mesh(slabGeo, s1Mat);
-      slab1.position.set(0, 0.32 + floorH, 0);
-      registerMesh(slab1, concreteItem, 0x64748b, 2);
+      slab1.position.set(0, baseElevation + floorH, 0);
+      registerMesh(slab1, slabsParapetItem, 0x64748b, 2, 'slabs_parapet');
 
       if (hasTwoFloors) {
         const s2Mat = createTrackedMat(0x64748b, { roughness: 0.72, metalness: 0.15 });
         const slab2 = new THREE.Mesh(slabGeo, s2Mat);
-        slab2.position.set(0, 0.32 + floorH * 2, 0);
-        registerMesh(slab2, concreteItem, 0x64748b, 2);
+        slab2.position.set(0, baseElevation + floorH * 2, 0);
+        registerMesh(slab2, slabsParapetItem, 0x64748b, 2, 'slabs_parapet');
       }
+
+      // Roof Parapet Walls (5.4)
+      const roofY = baseElevation + (hasTwoFloors ? floorH * 2 : floorH) + 0.12;
+      const parapetColor = 0x94a3b8;
+      const parH = 0.85;
+      const pXGeo = trackGeo(new THREE.BoxGeometry(villaW + 0.3, parH, 0.2));
+      const pZGeo = trackGeo(new THREE.BoxGeometry(0.2, parH, villaD + 0.3));
+
+      [-villaD / 2 - 0.05, villaD / 2 + 0.05].forEach((pz) => {
+        const pMat = createTrackedMat(parapetColor, { roughness: 0.7, metalness: 0.1 });
+        const pMesh = new THREE.Mesh(pXGeo, pMat);
+        pMesh.position.set(0, roofY + parH / 2, pz);
+        registerMesh(pMesh, slabsParapetItem, parapetColor, 2, 'slabs_parapet');
+      });
+      [-villaW / 2 - 0.05, villaW / 2 + 0.05].forEach((px) => {
+        const pMat = createTrackedMat(parapetColor, { roughness: 0.7, metalness: 0.1 });
+        const pMesh = new THREE.Mesh(pZGeo, pMat);
+        pMesh.position.set(px, roofY + parH / 2, 0);
+        registerMesh(pMesh, slabsParapetItem, parapetColor, 2, 'slabs_parapet');
+      });
     }
 
-    // 3. Masonry Perimeter & Interior Room Partitions (Phase 3)
+    // 8. Masonry Perimeter & Interior Room Partitions (6.1..6.4)
     if (masonryItem) {
       const wallColor = 0xcbd5e1;
       const wallH = floorH - 0.24;
-      const levels = hasTwoFloors ? [0.32, 0.32 + floorH + 0.12] : [0.32];
+      const levels = hasTwoFloors
+        ? [baseElevation, baseElevation + floorH + 0.12]
+        : [baseElevation];
 
       levels.forEach((baseY) => {
-        // Exterior walls (North, West, East, and split South)
         const backGeo = trackGeo(new THREE.BoxGeometry(villaW, wallH, 0.22));
         const bMat = createTrackedMat(wallColor, {
           roughness: 0.76,
@@ -581,7 +843,7 @@ export function buildDynamicBimModel(
         });
         const back = new THREE.Mesh(backGeo, bMat);
         back.position.set(0, baseY + wallH / 2, -villaD / 2);
-        registerMesh(back, masonryItem, wallColor, 3);
+        registerMesh(back, masonryItem, wallColor, 3, 'masonry');
 
         const sideGeo = trackGeo(new THREE.BoxGeometry(0.22, wallH, villaD));
         [-villaW / 2, villaW / 2].forEach((sx) => {
@@ -592,10 +854,9 @@ export function buildDynamicBimModel(
           });
           const side = new THREE.Mesh(sideGeo, sMat);
           side.position.set(sx, baseY + wallH / 2, 0);
-          registerMesh(side, masonryItem, wallColor, 3);
+          registerMesh(side, masonryItem, wallColor, 3, 'masonry');
         });
 
-        // Interior Room Partition Walls (cross rooms)
         const intZGeo = trackGeo(new THREE.BoxGeometry(0.16, wallH, villaD - 0.4));
         const intZMat = createTrackedMat(0x94a3b8, {
           roughness: 0.8,
@@ -604,7 +865,7 @@ export function buildDynamicBimModel(
         });
         const intZ = new THREE.Mesh(intZGeo, intZMat);
         intZ.position.set(-0.6, baseY + wallH / 2, 0);
-        registerMesh(intZ, masonryItem, 0x94a3b8, 3);
+        registerMesh(intZ, masonryItem, 0x94a3b8, 3, 'masonry');
 
         const intXGeo = trackGeo(new THREE.BoxGeometry(villaW - 0.4, wallH, 0.16));
         const intXMat = createTrackedMat(0x94a3b8, {
@@ -614,14 +875,14 @@ export function buildDynamicBimModel(
         });
         const intX = new THREE.Mesh(intXGeo, intXMat);
         intX.position.set(0, baseY + wallH / 2, 0.4);
-        registerMesh(intX, masonryItem, 0x94a3b8, 3);
+        registerMesh(intX, masonryItem, 0x94a3b8, 3, 'masonry');
       });
     }
 
-    // 4. Waterproofing Roof Cap / Parapet (Phase 3)
+    // 9. Waterproofing Roof Cap (Phase 3)
     if (waterproofItem) {
       const wpColor = 0x0ea5e9;
-      const topY = 0.32 + (hasTwoFloors ? floorH * 2 : floorH) + 0.18;
+      const topY = baseElevation + (hasTwoFloors ? floorH * 2 : floorH) + 0.18;
       const wpGeo = trackGeo(new THREE.BoxGeometry(villaW + 0.1, 0.14, villaD + 0.1));
       const wpMat = createTrackedMat(wpColor, { roughness: 0.45, metalness: 0.25 });
       const wp = new THREE.Mesh(wpGeo, wpMat);
@@ -629,25 +890,25 @@ export function buildDynamicBimModel(
       registerMesh(wp, waterproofItem, wpColor, 3);
     }
 
-    // 5. Doors & Glazed Windows (Phase 3)
+    // 10. Doors & Glazed Windows (Phase 3)
     if (openingsItem) {
       const glassColor = 0x38bdf8;
       const doorGeo = trackGeo(new THREE.BoxGeometry(1.8, 2.4, 0.18));
       const doorMat = createTrackedMat(0xc59b4e, { roughness: 0.3, metalness: 0.75 });
       const mainDoor = new THREE.Mesh(doorGeo, doorMat);
-      mainDoor.position.set(0, 0.32 + 1.2, villaD / 2);
+      mainDoor.position.set(0, baseElevation + 1.2, villaD / 2);
       registerMesh(mainDoor, openingsItem, 0xc59b4e, 3);
 
       const winGeo = trackGeo(new THREE.BoxGeometry(2.1, 1.5, 0.14));
       const winPositions: [number, number][] = [
-        [-3.1, 0.32 + 1.6],
-        [3.1, 0.32 + 1.6],
+        [-3.1, baseElevation + 1.6],
+        [3.1, baseElevation + 1.6],
       ];
       if (hasTwoFloors) {
         winPositions.push(
-          [-3.1, 0.32 + floorH + 1.6],
-          [0, 0.32 + floorH + 1.6],
-          [3.1, 0.32 + floorH + 1.6]
+          [-3.1, baseElevation + floorH + 1.6],
+          [0, baseElevation + floorH + 1.6],
+          [3.1, baseElevation + floorH + 1.6]
         );
       }
       winPositions.forEach(([wx, wy]) => {
@@ -662,17 +923,17 @@ export function buildDynamicBimModel(
       });
     }
 
-    // 6. Interior Finishes Accent Band / Floor Finish (Phase 4)
+    // 11. Interior Finishes Floor Finish (Phase 4)
     if (finishItem) {
       const finColor = 0xe2e8f0;
       const finGeo = trackGeo(new THREE.BoxGeometry(villaW - 0.5, 0.08, villaD - 0.5));
       const finMat = createTrackedMat(finColor, { roughness: 0.35, metalness: 0.1 });
       const fin = new THREE.Mesh(finGeo, finMat);
-      fin.position.set(0, 0.36, 0);
+      fin.position.set(0, baseElevation + 0.04, 0);
       registerMesh(fin, finishItem, finColor, 4);
     }
 
-    // 7. Elevator Core (Phase 2)
+    // 12. Elevator Core (Phase 2)
     if (elevatorItem) {
       const elColor = 0xc59b4e;
       const elH = hasTwoFloors ? floorH * 2 + 1.2 : floorH + 1.0;
@@ -683,14 +944,14 @@ export function buildDynamicBimModel(
         opacity: 0.72,
       });
       const el = new THREE.Mesh(elGeo, elMat);
-      el.position.set(2.8, 0.32 + elH / 2, -2.2);
+      el.position.set(2.8, baseElevation + elH / 2, -2.2);
       registerMesh(el, elevatorItem, elColor, 2);
     }
 
-    // 8. Rooftop HVAC / MEP Units (Phase 4)
+    // 13. Rooftop HVAC / MEP Units (Phase 4)
     if (mepItem) {
       const mepColor = 0x2dd4bf;
-      const topY = 0.32 + (hasTwoFloors ? floorH * 2 : floorH) + 0.6;
+      const topY = baseElevation + (hasTwoFloors ? floorH * 2 : floorH) + 0.6;
       const unitGeo = trackGeo(new THREE.BoxGeometry(1.3, 0.75, 1.1));
       [-2.2, 2.2].forEach((ux) => {
         const uMat = createTrackedMat(mepColor, { roughness: 0.35, metalness: 0.6 });
@@ -700,7 +961,7 @@ export function buildDynamicBimModel(
       });
     }
 
-    // 9. Hardscape / Pool (Phase 5)
+    // 14. Hardscape / Pool (Phase 5)
     if (poolItem) {
       const poolColor = 0x0ea5e9;
       const poolGeo = trackGeo(new THREE.BoxGeometry(4.4, 0.2, 2.8));
@@ -714,7 +975,7 @@ export function buildDynamicBimModel(
       registerMesh(pool, poolItem, poolColor, 5);
     }
 
-    // 10. Optional External Boundary Wall / Gate / Manholes / HASANTAK
+    // 15. Optional External Boundary Wall & Gates (16.6..16.8)
     if (wallItem || gateItem || manholeItem || hasantakItem) {
       renderPerimeterBoundary(
         11.5,

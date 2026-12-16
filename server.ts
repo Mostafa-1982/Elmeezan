@@ -8,6 +8,7 @@ import { createServer as createViteServer } from 'vite';
 import {
   APPROVED_BOQ_UNITS,
   buildServerReferencePromptGuide,
+  getCatalogSnForKey,
   matchReferenceCatalogItem,
   normalizeApprovedUnit,
 } from './src/data/referenceCatalog.ts';
@@ -89,7 +90,57 @@ const BOQ_ARRAY_SCHEMA = {
       },
       quantity: {
         type: 'number',
-        description: 'Extracted numeric quantity (0 if dimensions are missing on the sheet).',
+        description:
+          'Exact calculated numeric quantity ONLY from written dimensions/schedules (equal to zones.mainBuilding + zones.annexes + zones.boundaryWall). MUST be 0 if ANY dimension is missing or unreadable.',
+      },
+      zones: {
+        type: 'object',
+        description:
+          'Optional 3-zone quantity breakdown so mainBuilding + annexes + boundaryWall equals quantity. General project-wide lump-sum items (like 1.1 Mobilization L.S.) put 1 in mainBuilding and 0 in annexes & boundaryWall.',
+        properties: {
+          mainBuilding: { type: 'number' },
+          annexes: { type: 'number' },
+          boundaryWall: { type: 'number' },
+        },
+      },
+      sourceBoxes: {
+        type: 'array',
+        description:
+          'Optional bounding boxes on the drawing/schedule locating each detected zone item. Return [] if unclear—never invent coordinates.',
+        items: {
+          type: 'object',
+          properties: {
+            zone: {
+              type: 'string',
+              enum: ['mainBuilding', 'annexes', 'boundaryWall'],
+            },
+            fileName: { type: 'string' },
+            page: { type: 'integer' },
+            box: {
+              type: 'array',
+              items: { type: 'integer' },
+              description: '[ymin, xmin, ymax, xmax] normalized 0 to 1000.',
+            },
+            label: { type: 'string' },
+          },
+          required: ['zone', 'box', 'label'],
+        },
+      },
+      dimensionFormula: {
+        type: 'string',
+        description:
+          'Exact calculation formula with written dimensions read from the drawing (e.g., "4 قواعد × 1.80 × 1.80 × 0.50 = 6.48 م3"), OR explicit Arabic note explaining the missing dimension if incomplete.',
+      },
+      quantitySource: {
+        type: 'string',
+        enum: ['جدول صريح', 'بُعد مكتوب', 'بند مقطوع قياسي', 'غير مكتمل'],
+        description:
+          'Exact evidence source: "جدول صريح" (explicit schedule), "بُعد مكتوب" (explicit written dimensions on plan/section), "بند مقطوع قياسي" (for LS/Item lump-sum items present in project), or "غير مكتمل" (measured item missing dimension).',
+      },
+      missingDimensionNote: {
+        type: 'string',
+        description:
+          'When quantitySource is "غير مكتمل", state the exact missing dimension in Arabic (e.g., "ينقص السُمك" or "الارتفاع غير مذكور"). Empty string otherwise (always empty for LS/Item).',
       },
       psPcRate: {
         type: 'number',
@@ -103,7 +154,7 @@ const BOQ_ARRAY_SCHEMA = {
       status: {
         type: 'string',
         description:
-          'One of: "priced" (matched reference rate with clear qty), "estimated" (indicative measurement), "needs_audit" (missing dimensions on sheet), or "by_owner" (على المالك).',
+          'One of: "priced" (matched reference rate with explicit schedule/written dimensions), "estimated" (indicative written measurement), "needs_audit" (missing ANY dimension or incomplete), or "by_owner" (على المالك).',
       },
       pageNumber: {
         type: 'integer',
@@ -117,6 +168,8 @@ const BOQ_ARRAY_SCHEMA = {
       'nameEn',
       'unit',
       'quantity',
+      'dimensionFormula',
+      'quantitySource',
       'unitPrice',
       'status',
       'pageNumber',
@@ -130,10 +183,35 @@ const SYSTEM_INSTRUCTION = `You are a Senior UAE/GCC Quantity Surveyor.
 Analyze the single engineering drawing/BOQ page provided and return ONLY a strict JSON array of BOQ items.
 NEVER include or invent any company name, letterhead, logo text, or contact details in any field.
 
+STRICT ZERO-GUESSING & SINGLE SOURCE OF TRUTH RULES (MANDATORY):
+1. NEVER invent, assume, or visually estimate by eye any dimension that is not explicitly written on the sheet (ممنوع اختراع أي بُعد غير مكتوب أو التقدير البصري بالعين).
+2. Truth Source Priority:
+   - Priority 1: Explicit Structural & Architectural Schedules ("جدول صريح": Footing/Column/Beam/Slab/Door/Window/MEP schedules).
+   - Priority 2: Explicit written dimensions on plans and sections ("بُعد مكتوب").
+   - NEVER use visual scaling/eyeballing.
+3. For EVERY measured item (m3, m2, LM, R.M., No.), write the exact dimensions and arithmetic read from the sheet in "dimensionFormula" (example: "4 قواعد × 1.80 × 1.80 × 0.50 = 6.48 م3") and classify "quantitySource" strictly as one of: "جدول صريح" | "بُعد مكتوب" | "بند مقطوع قياسي" | "غير مكتمل".
+4. If EVEN ONE required dimension (such as height, depth, thickness, width, or count) is missing on a measured item (m3, m2, LM, R.M., No.):
+   - Set quantity = 0.
+   - Set quantitySource = "غير مكتمل".
+   - Set status = "needs_audit".
+   - State the exact missing dimension in Arabic inside "missingDimensionNote" and "dimensionFormula" (e.g., "ينقص بُعد: الارتفاع / السُمك غير مكتوب في اللوحة").
+5. LUMP-SUM EXEMPTION & 3-ZONE ALLOCATION (MANDATORY):
+   - Exempt lump-sum items with unit "LS" or "Item" from the dimension requirement.
+   - Whenever an LS or Item work exists on the drawing/project, set quantity = 1, quantitySource = "بند مقطوع قياسي", missingDimensionNote = "", and dimensionFormula = "بند مقطوع قياسي (1 LS)" or "بند مقطوع قياسي (1 Item)".
+   - Optionally populate "zones": { "mainBuilding": number, "annexes": number, "boundaryWall": number } when quantities span distinct zones (Main Building / Annexes / Boundary Wall), ensuring their sum equals "quantity". For general project-wide lump-sum items (like 1.1 Mobilization L.S.), put 1 in mainBuilding and 0 in annexes & boundaryWall.
+6. LIVE DIMENSION LINK BOUNDING BOXES (sourceBoxes):
+   - Optionally include "sourceBoxes": [{ "zone": "mainBuilding"|"annexes"|"boundaryWall", "fileName": string, "page": number, "box": [ymin, xmin, ymax, xmax], "label": string }] with normalized 0..1000 coordinates highlighting the schedule row or dimensioned drawing zone where the item was read.
+   - STRICTLY return "sourceBoxes": [] whenever location on the page is unclear—NEVER fabricate coordinates.
+7. ANTI-MULTIPLICATION & EXACT SYMBOL COUNTING RULES (CRITICAL):
+   - Rely STRICTLY on drawing geometry, schedules, and explicit written dimensions—NEVER infer or multiply quantities from project titles or text descriptions.
+   - NEVER multiply boundary wall perimeter, wall length, slab area, or any element quantity by the number of rooms, offices, shops, or annexes. Calculate each architectural/structural element strictly ONCE from the actual layout perimeter/dimensions and add distinct zones cleanly (Main Building + Annexes + Boundary Wall).
+   - For counted items (doors, windows, manholes, footings, columns, sanitary/AC units), count EVERY actual repeated symbol occurrence on the plans—NEVER report 1 just because a type appears on one schedule row.
+
 STANDARD 16 SECTIONS & REFERENCE RATES (AED):
 ${REFERENCE_PROMPT_GUIDE}
 
 RULES:
+- Match catalog items strictly using the exact SN, English description, Arabic description, and approved unit from the list above without inventing, deleting, or renaming catalog items.
 - Classify every extracted item strictly into one of the 16 sections ("01" to "16"). Never invent random or extra categories.
 - For section "07" (Finishing Works), set subCategory to "7.1" (Walls Works), "7.2" (Flooring Works), or "7.3" (False Ceiling & Gypsum Works).
 - Use ONLY the approved units: LS, Item, m3, m2, LM, R.M., No.
@@ -141,9 +219,9 @@ RULES:
 - If an item is marked "by owner" / "على المالك" in the reference list or drawing, set status="by_owner" and unitPrice=0 (keep psPcRate if specified, e.g. Interlock P.S 25, Kerbstone P.S 18).
 - Status rules:
   * "by_owner": item is by owner (rate = 0).
-  * "needs_audit": dimensions/details on the drawing are missing or unclear (or quantity = 0).
-  * "estimated": quantity is measured indicatively from the drawing without full schedule breakdown.
-  * "priced": clear dimensions/count matched with reference rate.
+  * "needs_audit": measured item missing ANY dimension, quantitySource="غير مكتمل", or quantity = 0.
+  * "estimated": derived from explicit written dimensions on plans/sections without full schedule confirmation.
+  * "priced": clear dimensions/count from explicit schedule/written dims or LS/Item lump-sum matched with reference rate.
 - Set pageNumber on every item to the exact source page number specified in the prompt.
 - Return ONLY a JSON array matching the schema—no markdown fences, no commentary, no wrapper object. If no measurable items exist on this page (e.g., cover sheet), return [].`;
 
@@ -268,7 +346,8 @@ function normalizeAuditStatus(
 function safeParseBoqItems(
   rawText: string,
   fallbackPageNumber: number,
-  fallbackDiscipline: string
+  fallbackDiscipline: string,
+  safeFileName: string
 ) {
   const cleaned = stripMarkdownFences(rawText);
   let rawArray: unknown[] | null = null;
@@ -326,7 +405,120 @@ function safeParseBoqItems(
             : refMatch?.subCategory
           : undefined;
 
-      const quantity = Math.max(0, Number(entry.quantity) || 0);
+      let finalUnit = normalizeApprovedUnit(entry.unit);
+      if (refMatch) {
+        finalUnit = refMatch.unit;
+      }
+
+      const isLumpSumUnit = finalUnit === 'LS' || finalUnit === 'Item';
+      const rawQuantity = Math.max(0, Number(entry.quantity) || 0);
+      let missingDimensionNote = String(entry.missingDimensionNote ?? '').trim();
+      const rawDimensionFormula = String(entry.dimensionFormula ?? '').trim();
+      const rawSource = String(entry.quantitySource ?? '').trim();
+
+      let quantitySource:
+        | 'جدول صريح'
+        | 'بُعد مكتوب'
+        | 'بند مقطوع قياسي'
+        | 'غير مكتمل';
+      let initialQuantity: number;
+
+      if (isLumpSumUnit) {
+        quantitySource = 'بند مقطوع قياسي';
+        initialQuantity = rawQuantity > 0 ? rawQuantity : 1;
+        missingDimensionNote = '';
+      } else {
+        if (
+          missingDimensionNote.length > 0 ||
+          rawSource === 'غير مكتمل' ||
+          rawSource.includes('ناقص')
+        ) {
+          quantitySource = 'غير مكتمل';
+        } else if (rawSource === 'جدول صريح' || rawSource.includes('جدول')) {
+          quantitySource = 'جدول صريح';
+        } else if (
+          rawSource === 'بُعد مكتوب' ||
+          rawSource === 'بعد مكتوب' ||
+          rawSource.includes('مكتوب')
+        ) {
+          quantitySource = 'بُعد مكتوب';
+        } else if (rawQuantity <= 0 || rawDimensionFormula.length === 0) {
+          quantitySource = 'غير مكتمل';
+        } else {
+          quantitySource = 'بُعد مكتوب';
+        }
+        initialQuantity = quantitySource === 'غير مكتمل' ? 0 : rawQuantity;
+      }
+
+      // Sanitize zones while preserving quantity = mainBuilding + annexes + boundaryWall
+      const roundZ = (v: number) =>
+        !Number.isFinite(v) || v <= 0 ? 0 : Math.round(v * 1000) / 1000;
+      const rawZonesObj =
+        entry.zones && typeof entry.zones === 'object'
+          ? (entry.zones as Record<string, unknown>)
+          : null;
+      let zMain = rawZonesObj ? roundZ(Number(rawZonesObj.mainBuilding) || 0) : 0;
+      let zAnnex = rawZonesObj ? roundZ(Number(rawZonesObj.annexes) || 0) : 0;
+      let zBoundary = rawZonesObj ? roundZ(Number(rawZonesObj.boundaryWall) || 0) : 0;
+      if (zMain + zAnnex + zBoundary <= 0 && initialQuantity > 0) {
+        const isBoundary =
+          refMatch?.key === '16_compound_boundary_wall' ||
+          refMatch?.key === '16_passenger_gate' ||
+          refMatch?.key === '16_main_gate';
+        if (isBoundary) {
+          zBoundary = roundZ(initialQuantity);
+        } else {
+          zMain = roundZ(initialQuantity);
+        }
+      }
+      const quantity =
+        quantitySource === 'غير مكتمل'
+          ? 0
+          : roundZ(zMain + zAnnex + zBoundary) || roundZ(initialQuantity);
+      const zones =
+        quantity === 0
+          ? { mainBuilding: 0, annexes: 0, boundaryWall: 0 }
+          : { mainBuilding: zMain, annexes: zAnnex, boundaryWall: zBoundary };
+
+      const pageNumber = Math.max(
+        1,
+        Math.round(Number(entry.pageNumber) || fallbackPageNumber)
+      );
+
+      // Sanitize sourceBoxes (never invent coordinates; discard invalid/inverted ones)
+      const sourceBoxes = Array.isArray(entry.sourceBoxes)
+        ? entry.sourceBoxes
+            .map((sb) => {
+              if (!sb || typeof sb !== 'object') return null;
+              const rec = sb as Record<string, unknown>;
+              if (!Array.isArray(rec.box) || rec.box.length < 4) return null;
+              const coords = rec.box.slice(0, 4).map((v) => Number(v));
+              if (coords.some((n) => !Number.isFinite(n))) return null;
+              const ymin = Math.max(0, Math.min(1000, Math.round(coords[0])));
+              const xmin = Math.max(0, Math.min(1000, Math.round(coords[1])));
+              const ymax = Math.max(0, Math.min(1000, Math.round(coords[2])));
+              const xmax = Math.max(0, Math.min(1000, Math.round(coords[3])));
+              if (ymax - ymin < 4 || xmax - xmin < 4) return null;
+              const zRaw = String(rec.zone ?? '').trim();
+              const zone =
+                zRaw === 'annexes' || zRaw === 'boundaryWall'
+                  ? zRaw
+                  : 'mainBuilding';
+              return {
+                zone,
+                fileName: String(rec.fileName ?? '').trim() || safeFileName,
+                page: Math.max(1, Math.round(Number(rec.page) || pageNumber)),
+                box: [ymin, xmin, ymax, xmax] as [number, number, number, number],
+                label:
+                  String(rec.label ?? '').trim() ||
+                  refMatch?.nameAr ||
+                  nameAr ||
+                  nameEn,
+              };
+            })
+            .filter((b): b is NonNullable<typeof b> => b !== null)
+        : [];
+
       const rawPrice = Math.max(0, Number(entry.unitPrice) || 0);
       const rawPsPc = Number(entry.psPcRate);
 
@@ -337,10 +529,8 @@ function safeParseBoqItems(
       let finalRate = responsibility === 'by_owner' ? 0 : rawPrice;
       let finalPsPc: number | null =
         Number.isFinite(rawPsPc) && rawPsPc > 0 ? rawPsPc : null;
-      let finalUnit = normalizeApprovedUnit(entry.unit);
 
       if (refMatch) {
-        finalUnit = refMatch.unit;
         if (refMatch.psRate !== null) {
           finalPsPc = refMatch.psRate;
         }
@@ -350,33 +540,57 @@ function safeParseBoqItems(
           finalRate = 0;
         } else if (responsibility !== 'by_owner') {
           finalRate = refMatch.rate;
-          if (quantity === 0) {
+          if (quantity === 0 || quantitySource === 'غير مكتمل') {
             auditStatus = 'needs_audit';
+          } else if (isLumpSumUnit) {
+            auditStatus = 'priced';
           } else if (auditStatus !== 'needs_audit' && auditStatus !== 'estimated') {
             auditStatus = 'priced';
           }
         }
-      } else if (responsibility !== 'by_owner' && quantity === 0) {
+      } else if (
+        responsibility !== 'by_owner' &&
+        (quantity === 0 || quantitySource === 'غير مكتمل')
+      ) {
         auditStatus = 'needs_audit';
+      } else if (
+        isLumpSumUnit &&
+        responsibility !== 'by_owner' &&
+        auditStatus === 'needs_audit'
+      ) {
+        auditStatus = finalRate > 0 ? 'priced' : 'estimated';
       }
 
-      const pageNumber = Math.max(
-        1,
-        Math.round(Number(entry.pageNumber) || fallbackPageNumber)
-      );
+      const dimensionFormula = isLumpSumUnit
+        ? rawDimensionFormula && !rawDimensionFormula.includes('ينقص')
+          ? rawDimensionFormula
+          : `بند مقطوع قياسي (${quantity} ${finalUnit})`
+        : rawDimensionFormula ||
+          missingDimensionNote ||
+          (quantitySource === 'غير مكتمل'
+            ? 'ينقص بُعد أو تفاصيل صريحة من اللوحة'
+            : `${quantity} ${finalUnit}`);
+
+      const lockedSn = refMatch ? getCatalogSnForKey(refMatch.key) : undefined;
 
       return {
         code:
+          lockedSn ||
           String(entry.code ?? '').trim() ||
-          `${subCategory ?? categoryId ?? '06'}.${String(idx + 1).padStart(2, '0')}`,
+          `${subCategory ?? String(Number(categoryId || '6'))}.${idx + 1}`,
         canonicalKey: refMatch?.key,
         categoryId,
         subCategory,
         discipline: fallbackDiscipline,
-        nameAr: nameAr || refMatch?.nameAr || nameEn || `بند هندسي #${idx + 1}`,
-        nameEn: nameEn || refMatch?.nameEn || nameAr || `Engineering Item #${idx + 1}`,
+        nameAr: refMatch?.nameAr || nameAr || nameEn || `بند هندسي #${idx + 1}`,
+        nameEn: refMatch?.nameEn || nameEn || nameAr || `Engineering Item #${idx + 1}`,
         unit: finalUnit,
         quantity,
+        zones,
+        sourceBoxes,
+        dimensionFormula,
+        quantitySource,
+        missingDimensionNote: missingDimensionNote || undefined,
         psPcRate: finalPsPc,
         unitPrice: finalRate,
         responsibility,
@@ -662,6 +876,7 @@ async function startServer() {
             )}`
           : 'No prior items extracted yet.';
 
+      // Strictly exclude project metadata (clientName, consultantName, projectDescription) from Gemini input
       const userPrompt = `File: "${safeFileName}" | Page ${pageNumber} of ${totalPages} | Selected Discipline: ${disciplineText}.
 Extract every measurable BOQ line item visible on this single page only. Use pageNumber=${pageNumber} on all items.
 ${existingContext}`;
@@ -758,7 +973,8 @@ ${existingContext}`;
       const { items, recoveredPartial } = safeParseBoqItems(
         rawText,
         pageNumber,
-        discipline
+        discipline,
+        safeFileName
       );
 
       return res.json({

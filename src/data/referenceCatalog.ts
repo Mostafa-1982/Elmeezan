@@ -1298,14 +1298,53 @@ export function matchReferenceCatalogItem(
   return bestEntry;
 }
 
+export function normalizeSnCode(rawSn: string | undefined): string {
+  if (!rawSn) return '';
+  return rawSn
+    .trim()
+    .split('.')
+    .map((part) => {
+      const n = Number(part);
+      return Number.isFinite(n) && /^\d+$/.test(part) ? String(n) : part;
+    })
+    .join('.');
+}
+
+const CATALOG_SN_MAP = new Map<string, string>();
+const CATALOG_ORDER_MAP = new Map<string, number>();
+
+(() => {
+  const sectionCounters = new Map<string, number>();
+  REFERENCE_BOQ_CATALOG.forEach((entry, globalIndex) => {
+    const bucket = entry.subCategory
+      ? entry.subCategory
+      : String(Number(entry.categoryId));
+    const nextNum = (sectionCounters.get(bucket) ?? 0) + 1;
+    sectionCounters.set(bucket, nextNum);
+    CATALOG_SN_MAP.set(entry.key, `${bucket}.${nextNum}`);
+    CATALOG_ORDER_MAP.set(entry.key, globalIndex);
+  });
+})();
+
+export function getCatalogSnForKey(key: string | undefined): string | undefined {
+  if (!key) return undefined;
+  return CATALOG_SN_MAP.get(key);
+}
+
+export function getCatalogOrderForKey(key: string | undefined): number {
+  if (!key) return Number.MAX_SAFE_INTEGER;
+  return CATALOG_ORDER_MAP.get(key) ?? Number.MAX_SAFE_INTEGER;
+}
+
 export function buildServerReferencePromptGuide(): string {
   const grouped = new Map<string, string[]>();
   for (const entry of REFERENCE_BOQ_CATALOG) {
     const list = grouped.get(entry.categoryId) ?? [];
+    const sn = CATALOG_SN_MAP.get(entry.key) ?? '';
     const subTag = entry.subCategory ? `[${entry.subCategory}] ` : '';
     const rateTag = entry.byOwner ? 'by_owner' : `${entry.rate} AED/${entry.unit}`;
     const psTag = entry.psRate !== null ? ` (P.S ${entry.psRate})` : '';
-    list.push(`${subTag}${entry.nameEn} = ${rateTag}${psTag}`);
+    list.push(`${sn ? `[SN ${sn}] ` : ''}${subTag}${entry.nameEn} = ${rateTag}${psTag}`);
     grouped.set(entry.categoryId, list);
   }
 

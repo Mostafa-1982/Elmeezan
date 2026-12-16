@@ -8,7 +8,12 @@ import { BimViewport } from './components/BimViewport';
 import { BoqPdfPanel, type CommitPagePayload } from './components/BoqPdfPanel';
 import { BoqPrintSheet } from './components/BoqPrintSheet';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import type { ApplyPdfMeasurementPayload } from './components/LiveDimensionPreviewPanel';
 import { TopHeader } from './components/TopHeader';
+import {
+  REFERENCE_BOQ_CATALOG,
+  getCatalogSnForKey,
+} from './data/referenceCatalog';
 import {
   TRANSLATIONS,
   type Language,
@@ -16,15 +21,26 @@ import {
   type WorkspaceMode,
 } from './i18n/translations';
 import {
+  clearAllManualSourceBoxes,
+  deleteManualSourceBoxForItem,
+  hydrateManualBoxesIntoItems,
+  saveManualSourceBoxForItem,
+} from './services/manualBoxesStorage';
+import {
   clearAllQueuedPdfBytes,
   deleteQueuedPdfBytes,
 } from './services/pdfQueueStorage';
 import { exportBoqToExcel, exportBoqToPdf } from './services/reportExport';
 import {
   BOQ_CATEGORIES,
+  ensureAll16SectionsPopulated,
   inferProjectTypology,
+  isLumpSumDuplicateExempt,
   mergeExtractedBoqItems,
+  roundZoneQty,
   type BoqItem,
+  type BoqSourceBox,
+  type BoqZoneKey,
   type FailedPdfPage,
   type ProcessedPdfFile,
   type ProjectMetadata,
@@ -115,7 +131,12 @@ function readInitialDraft(): SavedDraftState {
     };
 
     return {
-      boqItems: Array.isArray(parsed.boqItems) ? parsed.boqItems : [],
+      boqItems:
+        Array.isArray(parsed.boqItems) && parsed.boqItems.length > 0
+          ? hydrateManualBoxesIntoItems(
+              ensureAll16SectionsPopulated(parsed.boqItems)
+            )
+          : [],
       processedFiles: Array.isArray(parsed.processedFiles)
         ? parsed.processedFiles
         : [],
@@ -285,9 +306,10 @@ export default function App() {
       payload.discipline
     );
 
-    boqItemsRef.current = merged;
-    setBoqItems(merged);
-    setAiProjectType(inferProjectTypology(merged));
+    const hydratedMerged = hydrateManualBoxesIntoItems(merged);
+    boqItemsRef.current = hydratedMerged;
+    setBoqItems(hydratedMerged);
+    setAiProjectType(inferProjectTypology(hydratedMerged));
 
     const touchedCats = Array.from(
       new Set(
@@ -365,12 +387,258 @@ export default function App() {
   }, []);
 
   const handleUpdateQuantity = (itemId: string, quantity: number) => {
+    const nextQty = roundZoneQty(quantity);
+    setBoqItems((prev) =>
+      prev.map((item) => {
+        if (item.id !== itemId) return item;
+        const currentZones = item.zones || {
+          mainBuilding: item.quantity,
+          annexes: 0,
+          boundaryWall: 0,
+        };
+        const otherSum = roundZoneQty(
+          currentZones.annexes + currentZones.boundaryWall
+        );
+        let nextZones = currentZones;
+        if (otherSum === 0) {
+          nextZones = { mainBuilding: nextQty, annexes: 0, boundaryWall: 0 };
+        } else if (nextQty >= otherSum) {
+          nextZones = {
+            ...currentZones,
+            mainBuilding: roundZoneQty(nextQty - otherSum),
+          };
+        } else {
+          const curTotal = roundZoneQty(currentZones.mainBuilding + otherSum);
+          const ratio = curTotal > 0 ? nextQty / curTotal : 0;
+          const ann = roundZoneQty(currentZones.annexes * ratio);
+          const bnd = roundZoneQty(currentZones.boundaryWall * ratio);
+          const main = Math.max(0, roundZoneQty(nextQty - ann - bnd));
+          nextZones = { mainBuilding: main, annexes: ann, boundaryWall: bnd };
+        }
+        return {
+          ...item,
+          quantity: nextQty,
+          zones: nextZones,
+        };
+      })
+    );
+  };
+
+  const handleUpdateZoneQuantity = (
+    itemId: string,
+    zone: BoqZoneKey,
+    value: number
+  ) => {
+    const cleanVal = roundZoneQty(value);
+    setBoqItems((prev) =>
+      prev.map((item) => {
+        if (item.id !== itemId) return item;
+        const nextZones = {
+          ...(item.zones || { mainBuilding: 0, annexes: 0, boundaryWall: 0 }),
+          [zone]: cleanVal,
+        };
+        const nextQty = roundZoneQty(
+          nextZones.mainBuilding + nextZones.annexes + nextZones.boundaryWall
+        );
+        const lsExempt = isLumpSumDuplicateExempt(item.unit, nextQty);
+        const isDuplicate = !lsExempt && Boolean(item.possibleDuplicate);
+        return {
+          ...item,
+          zones: nextZones,
+          quantity: nextQty,
+          possibleDuplicate: isDuplicate,
+          auditStatus:
+            item.responsibility === 'by_owner'
+              ? 'by_owner'
+              : nextQty > 0 &&
+                  item.auditStatus === 'needs_audit' &&
+                  !isDuplicate
+                ? item.unitPrice > 0
+                  ? 'priced'
+                  : 'estimated'
+                : item.auditStatus,
+        };
+      })
+    );
+  };
+
+  const handleAddManualSourceBox = (itemId: string, box: BoqSourceBox) => {
+    const target = boqItemsRef.current.find((i) => i.id === itemId);
+    if (target) {
+      saveManualSourceBoxForItem(target, box);
+    }
     setBoqItems((prev) =>
       prev.map((item) =>
-        item.id === itemId ? { ...item, quantity } : item
+        item.id === itemId
+          ? { ...item, sourceBoxes: [...item.sourceBoxes, box] }
+          : item
       )
     );
   };
+
+  const handleDeleteSourceBox = (itemId: string, boxId: string) => {
+    const target = boqItemsRef.current.find((i) => i.id === itemId);
+    if (target) {
+      deleteManualSourceBoxForItem(target, boxId);
+    }
+    setBoqItems((prev) =>
+      prev.map((item) =>
+        item.id === itemId
+          ? {
+              ...item,
+              sourceBoxes: item.sourceBoxes.filter((b) => b.id !== boxId),
+            }
+          : item
+      )
+    );
+  };
+
+  const handleApplyPdfMeasurement = useCallback(
+    (payload: ApplyPdfMeasurementPayload) => {
+      const {
+        catalogKey,
+        existingItemId,
+        zone,
+        deltaQuantity,
+        formulaSegment,
+        sourceBox,
+      } = payload;
+      const cleanDelta = roundZoneQty(deltaQuantity);
+      if (cleanDelta <= 0) return undefined;
+
+      const currentItems = boqItemsRef.current;
+      const existingTarget = currentItems.find(
+        (it) =>
+          !it.isSectionPlaceholder &&
+          !it.canonicalKey.startsWith('placeholder_section_') &&
+          ((existingItemId && it.id === existingItemId) ||
+            it.canonicalKey === catalogKey)
+      );
+
+      if (existingTarget) {
+        saveManualSourceBoxForItem(existingTarget, sourceBox);
+        const updatedList = currentItems.map((item) => {
+          if (item.id !== existingTarget.id) return item;
+          const prevZones = item.zones || {
+            mainBuilding: item.quantity,
+            annexes: 0,
+            boundaryWall: 0,
+          };
+          const nextZones = {
+            ...prevZones,
+            [zone]: roundZoneQty((prevZones[zone] || 0) + cleanDelta),
+          };
+          const nextQty = roundZoneQty(
+            nextZones.mainBuilding +
+              nextZones.annexes +
+              nextZones.boundaryWall
+          );
+          const hasUsefulFormula =
+            Boolean(item.dimensionFormula) &&
+            item.quantity > 0 &&
+            item.quantitySource !== 'غير مكتمل' &&
+            !item.dimensionFormula?.includes('ينقص');
+          const nextFormula = hasUsefulFormula
+            ? `${item.dimensionFormula} + ${formulaSegment}`
+            : formulaSegment;
+          const nextSourceBoxes = [
+            ...item.sourceBoxes,
+            { ...sourceBox, isManual: true },
+          ];
+
+          return {
+            ...item,
+            zones: nextZones,
+            quantity: nextQty,
+            dimensionFormula: nextFormula,
+            quantitySource: 'بُعد مكتوب' as const,
+            missingDimensionNote: undefined,
+            possibleDuplicate: false,
+            auditStatus:
+              item.responsibility === 'by_owner'
+                ? ('by_owner' as const)
+                : item.unitPrice > 0
+                  ? ('priced' as const)
+                  : ('estimated' as const),
+            sourceBoxes: nextSourceBoxes,
+          };
+        });
+
+        boqItemsRef.current = updatedList;
+        setBoqItems(updatedList);
+        setAiProjectType(inferProjectTypology(updatedList));
+        setSelectedBoqItemId(existingTarget.id);
+        setExpandedCategories((prev) => ({
+          ...prev,
+          [existingTarget.categoryId]: true,
+        }));
+        setFocusRequestKey((k) => k + 1);
+        return {
+          itemId: existingTarget.id,
+          categoryId: existingTarget.categoryId,
+        };
+      }
+
+      const ref = REFERENCE_BOQ_CATALOG.find((c) => c.key === catalogKey);
+      if (!ref) return undefined;
+
+      const newId = `boq_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const zones = {
+        mainBuilding: zone === 'mainBuilding' ? cleanDelta : 0,
+        annexes: zone === 'annexes' ? cleanDelta : 0,
+        boundaryWall: zone === 'boundaryWall' ? cleanDelta : 0,
+      };
+      const responsibility = ref.byOwner ? ('by_owner' as const) : ('priced' as const);
+      const unitPrice = ref.byOwner ? 0 : ref.rate;
+
+      const newItem: BoqItem = {
+        id: newId,
+        code: getCatalogSnForKey(ref.key) || `${Number(ref.categoryId)}.1`,
+        canonicalKey: ref.key,
+        categoryId: ref.categoryId,
+        subCategory: ref.subCategory,
+        discipline: 'architectural',
+        nameAr: ref.nameAr,
+        nameEn: ref.nameEn,
+        unit: ref.unit,
+        quantity: cleanDelta,
+        zones,
+        sourceBoxes: [{ ...sourceBox, isManual: true }],
+        dimensionFormula: formulaSegment,
+        quantitySource: 'بُعد مكتوب',
+        possibleDuplicate: false,
+        isSectionPlaceholder: false,
+        psPcRate: ref.psRate,
+        unitPrice,
+        savedUnitPrice: unitPrice,
+        responsibility,
+        auditStatus:
+          responsibility === 'by_owner'
+            ? 'by_owner'
+            : unitPrice > 0
+              ? 'priced'
+              : 'estimated',
+        sourceFile: {
+          fileName: sourceBox.fileName,
+          pageNumber: sourceBox.page,
+        },
+        conflicts: [],
+      };
+
+      saveManualSourceBoxForItem(newItem, sourceBox);
+      const populated = hydrateManualBoxesIntoItems(
+        ensureAll16SectionsPopulated([...currentItems, newItem])
+      );
+      boqItemsRef.current = populated;
+      setBoqItems(populated);
+      setAiProjectType(inferProjectTypology(populated));
+      setSelectedBoqItemId(newId);
+      setExpandedCategories((prev) => ({ ...prev, [ref.categoryId]: true }));
+      setFocusRequestKey((k) => k + 1);
+      return { itemId: newId, categoryId: ref.categoryId };
+    },
+    []
+  );
 
   const handleUpdateUnitPrice = (itemId: string, unitPrice: number) => {
     setBoqItems((prev) =>
@@ -420,6 +688,7 @@ export default function App() {
         if (item.id !== itemId) return item;
         return {
           ...item,
+          possibleDuplicate: false,
           auditStatus:
             item.responsibility === 'by_owner'
               ? 'by_owner'
@@ -443,6 +712,7 @@ export default function App() {
     setLastSavedAt(null);
     setExpandedCategories(createDefaultExpandedMap());
     void clearAllQueuedPdfBytes();
+    clearAllManualSourceBoxes();
     try {
       localStorage.removeItem(STORAGE_DRAFT_KEY);
     } catch {
@@ -484,7 +754,7 @@ export default function App() {
 
   const handleExportExcel = () => {
     if (boqItems.length === 0) return;
-    exportBoqToExcel(boqItems, lang, projectMetadata);
+    void exportBoqToExcel(boqItems, lang, projectMetadata);
   };
 
   const handleExportPdf = async () => {
@@ -532,6 +802,7 @@ export default function App() {
               <BoqPdfPanel
                 t={t}
                 lang={lang}
+                theme={theme}
                 items={boqItems}
                 processedFiles={processedFiles}
                 queuedFiles={queuedFiles}
@@ -541,6 +812,9 @@ export default function App() {
                 selectedItemId={selectedBoqItemId}
                 focusRequestKey={focusRequestKey}
                 projectMetadata={projectMetadata}
+                typologySelection={typologySelection}
+                resolvedTypology={resolvedTypology}
+                onChangeTypology={setTypologySelection}
                 onChangeProjectMetadata={setProjectMetadata}
                 onToggleCategory={handleToggleCategory}
                 onExpandAll={handleExpandAll}
@@ -551,6 +825,10 @@ export default function App() {
                 onRecordFailedPage={handleRecordFailedPage}
                 onRemoveFailedPage={handleRemoveFailedPage}
                 onUpdateQuantity={handleUpdateQuantity}
+                onUpdateZoneQuantity={handleUpdateZoneQuantity}
+                onAddManualSourceBox={handleAddManualSourceBox}
+                onDeleteSourceBox={handleDeleteSourceBox}
+                onApplyPdfMeasurement={handleApplyPdfMeasurement}
                 onUpdateUnitPrice={handleUpdateUnitPrice}
                 onToggleResponsibility={handleToggleResponsibility}
                 onResolveAudit={handleResolveAudit}
@@ -582,6 +860,7 @@ export default function App() {
                 <BoqPdfPanel
                   t={t}
                   lang={lang}
+                  theme={theme}
                   compact
                   items={boqItems}
                   processedFiles={processedFiles}
@@ -592,6 +871,9 @@ export default function App() {
                   selectedItemId={selectedBoqItemId}
                   focusRequestKey={focusRequestKey}
                   projectMetadata={projectMetadata}
+                  typologySelection={typologySelection}
+                  resolvedTypology={resolvedTypology}
+                  onChangeTypology={setTypologySelection}
                   onChangeProjectMetadata={setProjectMetadata}
                   onToggleCategory={handleToggleCategory}
                   onExpandAll={handleExpandAll}
@@ -602,6 +884,10 @@ export default function App() {
                   onRecordFailedPage={handleRecordFailedPage}
                   onRemoveFailedPage={handleRemoveFailedPage}
                   onUpdateQuantity={handleUpdateQuantity}
+                  onUpdateZoneQuantity={handleUpdateZoneQuantity}
+                  onAddManualSourceBox={handleAddManualSourceBox}
+                  onDeleteSourceBox={handleDeleteSourceBox}
+                  onApplyPdfMeasurement={handleApplyPdfMeasurement}
                   onUpdateUnitPrice={handleUpdateUnitPrice}
                   onToggleResponsibility={handleToggleResponsibility}
                   onResolveAudit={handleResolveAudit}

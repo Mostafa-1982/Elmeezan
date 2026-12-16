@@ -19,6 +19,7 @@ import {
   buildDynamicBimModel,
   getCostColorHex,
   getPhaseForCategory,
+  resolveSnBimLayerGroup,
   type BimMeshMetadata,
   type GeneratedBimScene,
 } from '../bim/dynamicGenerator';
@@ -44,6 +45,9 @@ interface BimViewportProps {
   typologySelection: TypologySelection;
   resolvedTypology: ProjectTypology;
   selectedItemId: string | null;
+  compact?: boolean;
+  isolatedMode?: boolean;
+  onClearIsolation?: () => void;
   onChangeTypology: (selection: TypologySelection) => void;
   onSelectBoqItem: (itemId: string | null, categoryId?: string) => void;
   onOpenBoqItem: (itemId: string, categoryId: string) => void;
@@ -182,6 +186,9 @@ export function BimViewport({
   typologySelection,
   resolvedTypology,
   selectedItemId,
+  compact = false,
+  isolatedMode = false,
+  onClearIsolation,
   onChangeTypology,
   onSelectBoqItem,
   onOpenBoqItem,
@@ -237,13 +244,15 @@ export function BimViewport({
       mode: BimDimensionMode,
       phase: number,
       selectedId: string | null,
+      isolated: boolean,
       animateReveal?: boolean
     ) => void;
     applyVisualState: (
       nextItems: BoqItem[],
       mode: BimDimensionMode,
       phase: number,
-      selectedId: string | null
+      selectedId: string | null,
+      isolated: boolean
     ) => void;
   } | null>(null);
 
@@ -511,7 +520,8 @@ export function BimViewport({
       nextItems: BoqItem[],
       mode: BimDimensionMode,
       phase: number,
-      selectedId: string | null
+      selectedId: string | null,
+      isolated: boolean
     ) => {
       if (!currentGenerated) return;
 
@@ -524,6 +534,26 @@ export function BimViewport({
           if (tVal > maxLineTotal) maxLineTotal = tVal;
         }
       }
+
+      const selectedTarget = selectedId ? itemMap.get(selectedId) ?? null : null;
+      const targetLayer = selectedTarget
+        ? resolveSnBimLayerGroup(selectedTarget.code, selectedTarget.canonicalKey)
+        : 'other';
+
+      const matchesSelectedMesh = (meta: BimMeshMetadata): boolean => {
+        if (!selectedTarget) return false;
+        if (meta.boqItemId === selectedTarget.id) return true;
+        if (targetLayer !== 'other' && meta.layerGroup === targetLayer) return true;
+        return false;
+      };
+
+      const hasAnyDirectMatch =
+        Boolean(selectedTarget) &&
+        currentGenerated.interactiveMeshes.some((m) =>
+          matchesSelectedMesh(m.userData as BimMeshMetadata)
+        );
+
+      const shouldIsolate = Boolean(isolated && selectedTarget);
 
       currentGenerated.interactiveMeshes.forEach((mesh) => {
         const meta = mesh.userData as BimMeshMetadata;
@@ -540,13 +570,51 @@ export function BimViewport({
           mat.color.setHex(meta.baseColorHex);
         }
 
-        const isSelected = Boolean(selectedId && meta.boqItemId === selectedId);
-        if (isSelected) {
-          mat.emissive.setHex(0xc59b4e);
-          mat.emissiveIntensity = 0.42;
+        const isHighlighted = shouldIsolate
+          ? hasAnyDirectMatch
+            ? matchesSelectedMesh(meta)
+            : meta.categoryId === selectedTarget!.categoryId
+          : matchesSelectedMesh(meta);
+
+        if (shouldIsolate) {
+          if (isHighlighted) {
+            const targetOpacity = meta.baseOpacity ?? 1;
+            const nextTransparent = targetOpacity < 1;
+            if (mat.transparent !== nextTransparent) {
+              mat.transparent = nextTransparent;
+              mat.needsUpdate = true;
+            }
+            mat.opacity = targetOpacity;
+            mat.depthWrite = targetOpacity >= 0.99;
+            mat.emissive.setHex(0xc59b4e);
+            mat.emissiveIntensity = 0.48;
+          } else {
+            if (!mat.transparent) {
+              mat.transparent = true;
+              mat.needsUpdate = true;
+            }
+            mat.opacity = 0.18;
+            mat.depthWrite = false;
+            mat.emissive.setHex(0x000000);
+            mat.emissiveIntensity = 0;
+          }
         } else {
-          mat.emissive.setHex(0x000000);
-          mat.emissiveIntensity = 0;
+          const baseOpacity = meta.baseOpacity ?? 1;
+          const baseTransparent = baseOpacity < 1;
+          if (mat.transparent !== baseTransparent) {
+            mat.transparent = baseTransparent;
+            mat.needsUpdate = true;
+          }
+          mat.opacity = baseOpacity;
+          mat.depthWrite = true;
+
+          if (isHighlighted) {
+            mat.emissive.setHex(0xc59b4e);
+            mat.emissiveIntensity = 0.42;
+          } else {
+            mat.emissive.setHex(0x000000);
+            mat.emissiveIntensity = 0;
+          }
         }
       });
 
@@ -696,6 +764,7 @@ export function BimViewport({
         mode,
         phase,
         selectedId,
+        isolated,
         animateReveal = false
       ) => {
         if (currentGenerated) {
@@ -713,10 +782,10 @@ export function BimViewport({
           modelHolder.scale.set(1, 1, 1);
           modelReveal.active = false;
         }
-        applyVisualsInternal(nextItems, mode, phase, selectedId);
+        applyVisualsInternal(nextItems, mode, phase, selectedId, isolated);
       },
-      applyVisualState: (nextItems, mode, phase, selectedId) => {
-        applyVisualsInternal(nextItems, mode, phase, selectedId);
+      applyVisualState: (nextItems, mode, phase, selectedId, isolated) => {
+        applyVisualsInternal(nextItems, mode, phase, selectedId, isolated);
       },
     };
 
@@ -771,6 +840,7 @@ export function BimViewport({
       dimensionMode,
       timelinePhase,
       selectedItemId,
+      isolatedMode,
       typologyChanged
     );
 
@@ -781,15 +851,16 @@ export function BimViewport({
     }
   }, [items, resolvedTypology]);
 
-  // Update 4D visibility, 5D cost coloring, and selected mesh highlight
+  // Update 4D visibility, 5D cost coloring, and selected mesh isolation/highlight
   useEffect(() => {
     sceneApiRef.current?.applyVisualState(
       items,
       dimensionMode,
       timelinePhase,
-      selectedItemId
+      selectedItemId,
+      isolatedMode
     );
-  }, [items, dimensionMode, timelinePhase, selectedItemId]);
+  }, [items, dimensionMode, timelinePhase, selectedItemId, isolatedMode]);
 
   const dimModes: { id: BimDimensionMode; label: string }[] = [
     { id: '3d', label: t.bim.dimensions['3d'] },
@@ -806,48 +877,54 @@ export function BimViewport({
       aria-label={t.bim.sectionTitle}
       className="h-full flex flex-col gap-3"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white">
-            {t.bim.sectionTitle}
-          </h2>
-          <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400">
-            {t.bim.sectionSubtitle}
-          </p>
-        </div>
+      {!compact && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white">
+              {t.bim.sectionTitle}
+            </h2>
+            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400">
+              {t.bim.sectionSubtitle}
+            </p>
+          </div>
 
-        <div className="flex flex-wrap items-center gap-3">
-          <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
-            <span>{t.bim.typologyLabel}:</span>
-            <select
-              value={typologySelection}
-              onChange={(e) =>
-                onChangeTypology(e.target.value as TypologySelection)
-              }
-              className="px-2.5 py-1 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#C59B4E]"
+          <div className="flex flex-wrap items-center gap-3">
+            <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
+              <span>{t.bim.typologyLabel}:</span>
+              <select
+                value={typologySelection}
+                onChange={(e) =>
+                  onChangeTypology(e.target.value as TypologySelection)
+                }
+                className="px-2.5 py-1 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#C59B4E]"
+              >
+                <option value="auto">
+                  {t.bim.typologies.auto} ({t.bim.typologies[resolvedTypology]})
+                </option>
+                <option value="villa">{t.bim.typologies.villa}</option>
+                <option value="warehouse">{t.bim.typologies.warehouse}</option>
+                <option value="boundary_only">
+                  {t.bim.typologies.boundary_only}
+                </option>
+              </select>
+            </label>
+
+            <span
+              dir="ltr"
+              className="text-xs font-mono tabular-nums text-[#38BDF8]"
             >
-              <option value="auto">
-                {t.bim.typologies.auto} ({t.bim.typologies[resolvedTypology]})
-              </option>
-              <option value="villa">{t.bim.typologies.villa}</option>
-              <option value="warehouse">{t.bim.typologies.warehouse}</option>
-              <option value="boundary_only">
-                {t.bim.typologies.boundary_only}
-              </option>
-            </select>
-          </label>
-
-          <span
-            dir="ltr"
-            className="text-xs font-mono tabular-nums text-[#38BDF8]"
-          >
-            {t.bim.gridScaleLabel}
-          </span>
+              {t.bim.gridScaleLabel}
+            </span>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Unobstructed 3D Viewport Container */}
-      <div className="relative flex-1 min-h-[440px] rounded-xl border border-slate-200 dark:border-slate-800 bg-[#F8FAFC] dark:bg-[#090D16] overflow-hidden">
+      <div
+        className={`relative flex-1 ${
+          compact ? 'min-h-[340px]' : 'min-h-[440px]'
+        } rounded-xl border border-slate-200 dark:border-slate-800 bg-[#F8FAFC] dark:bg-[#090D16] overflow-hidden`}
+      >
         {webglUnavailable ? (
           <div className="w-full h-full flex flex-col items-center justify-center p-8 text-center space-y-2">
             <Box className="w-8 h-8 text-[#C59B4E]" />
@@ -862,19 +939,33 @@ export function BimViewport({
           <div ref={mountRef} className="w-full h-full cursor-grab active:cursor-grabbing" />
         )}
 
-        {/* Top-Start Minimal Readout (No backdrop-blur over WebGL) */}
+        {/* Top-Start Minimal Readout + Layer Isolation Reset (No backdrop-blur over WebGL) */}
         <div className="pointer-events-none absolute top-3 inset-x-3 flex items-center justify-between gap-3">
-          <div className="px-3 py-1.5 rounded-lg bg-white/95 dark:bg-[#111827]/95 border border-slate-200 dark:border-slate-800 text-[11px] font-mono text-slate-700 dark:text-slate-300 flex items-center gap-2">
-            <span dir="ltr" className="text-[#C59B4E] font-bold">
-              {dimensionMode.toUpperCase()}
-            </span>
-            <span aria-hidden="true">·</span>
-            <span>{t.bim.typologies[resolvedTypology]}</span>
+          <div className="pointer-events-auto flex items-center gap-2">
+            <div className="px-3 py-1.5 rounded-lg bg-white/95 dark:bg-[#111827]/95 border border-slate-200 dark:border-slate-800 text-[11px] font-mono text-slate-700 dark:text-slate-300 flex items-center gap-2">
+              <span dir="ltr" className="text-[#C59B4E] font-bold">
+                {dimensionMode.toUpperCase()}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span>{t.bim.typologies[resolvedTypology]}</span>
+            </div>
+
+            {isolatedMode && selectedItem && (
+              <button
+                type="button"
+                onClick={() => onClearIsolation?.()}
+                className="px-3 py-1.5 rounded-lg bg-[#C59B4E] text-[#090D16] hover:bg-[#b58c41] text-[11px] font-bold whitespace-nowrap cursor-pointer"
+              >
+                {t.bim.showAllLayersBtn}
+              </button>
+            )}
           </div>
 
-          <div className="hidden sm:block px-3 py-1.5 rounded-lg bg-white/95 dark:bg-[#111827]/95 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400">
-            {t.bim.sceneReadyHint}
-          </div>
+          {!compact && (
+            <div className="hidden sm:block px-3 py-1.5 rounded-lg bg-white/95 dark:bg-[#111827]/95 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400">
+              {t.bim.sceneReadyHint}
+            </div>
+          )}
         </div>
 
         {/* Empty State Card when no BOQ items with qty > 0 exist */}
@@ -892,8 +983,8 @@ export function BimViewport({
           </div>
         )}
 
-        {/* Selected 3D Mesh -> Live 5D BOQ Inspector Card */}
-        {selectedItem && (
+        {/* Selected 3D Mesh -> Live 5D BOQ Inspector Card (hidden in compact preview drawer) */}
+        {!compact && selectedItem && (
           <div className="absolute top-14 start-3 z-10 w-72 sm:w-80 rounded-xl bg-white/95 dark:bg-[#111827]/95 border border-[#C59B4E]/60 p-3.5 space-y-2.5 text-xs">
             <div className="flex items-start justify-between gap-2">
               <div className="space-y-0.5 min-w-0">
