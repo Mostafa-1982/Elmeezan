@@ -1,0 +1,158 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile isolated by owner UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the user."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Display name of the authenticated user."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "description": "Verified email address of the user."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Profile photo URL from Google Sign-In."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "DataTable": {
+      "title": "DataTable",
+      "description": "A user-owned structured database table definition with typed columns.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the user who owns this database table."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Human-readable name of the database table."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 240,
+          "description": "Short summary of what this table stores."
+        },
+        "icon": {
+          "type": "string",
+          "enum": ["table", "users", "briefcase", "package", "layers", "file-text"],
+          "maxLength": 32,
+          "description": "Visual icon identifier for the table."
+        },
+        "columns": {
+          "type": "array",
+          "description": "Bounded list (1 to 12) of column definitions containing key, label, type, and required."
+        },
+        "recordCount": {
+          "type": "number",
+          "description": "Non-negative count of records stored in the table."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the table was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the table was last modified."
+        }
+      },
+      "required": ["ownerId", "name", "icon", "columns", "recordCount", "createdAt", "updatedAt"]
+    },
+    "DataRecord": {
+      "title": "DataRecord",
+      "description": "A structured row stored inside a parent DataTable subcollection.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the record owner (must match parent table ownerId)."
+        },
+        "tableId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent table document ID."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Primary label or title for the record."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "pending", "completed", "archived"],
+          "maxLength": 32,
+          "description": "Lifecycle status of the record; archived is terminal."
+        },
+        "cells": {
+          "type": "object",
+          "description": "Map of up to 12 column values keyed by column key."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the record was last updated."
+        }
+      },
+      "required": ["ownerId", "tableId", "title", "status", "cells", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profiles keyed by Firebase Auth UID."
+    },
+    "/tables/{tableId}": {
+      "schema": { "$ref": "#/entities/DataTable" },
+      "description": "User-owned database table schemas and metadata."
+    },
+    "/tables/{tableId}/records/{recordId}": {
+      "schema": { "$ref": "#/entities/DataRecord" },
+      "description": "Records belonging to a specific database table."
+    }
+  }
+}

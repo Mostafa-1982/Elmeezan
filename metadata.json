@@ -1,0 +1,6 @@
+{
+  "name": "منصة الميزان | AL MEEZAN",
+  "description": "منصة هندسية متخصصة في حساب الكميات الهندسية الذكية (Quantity Takeoff) والعرض التفاعلي ثلاثي وخماسي الأبعاد (3D & 5D BIM Viewer).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

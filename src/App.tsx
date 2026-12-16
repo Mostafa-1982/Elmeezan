@@ -1,0 +1,583 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BimViewport } from './components/BimViewport';
+import { BoqPdfPanel, type CommitPagePayload } from './components/BoqPdfPanel';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { TopHeader } from './components/TopHeader';
+import {
+  TRANSLATIONS,
+  type Language,
+  type ThemeMode,
+  type WorkspaceMode,
+} from './i18n/translations';
+import {
+  clearAllQueuedPdfBytes,
+  deleteQueuedPdfBytes,
+} from './services/pdfQueueStorage';
+import { exportBoqToExcel, exportBoqToPdf } from './services/reportExport';
+import {
+  BOQ_CATEGORIES,
+  inferProjectTypology,
+  mergeExtractedBoqItems,
+  type BoqItem,
+  type FailedPdfPage,
+  type ProcessedPdfFile,
+  type ProjectTypology,
+  type QueuedPdfFile,
+  type TypologySelection,
+} from './types/boq';
+
+const STORAGE_THEME_KEY = 'almeezan_theme';
+const STORAGE_LANG_KEY = 'almeezan_lang';
+const STORAGE_DRAFT_KEY = 'almeezan_boq_draft_v1';
+
+interface SavedDraftState {
+  boqItems: BoqItem[];
+  processedFiles: ProcessedPdfFile[];
+  queuedFiles: QueuedPdfFile[];
+  failedPages: FailedPdfPage[];
+  aiProjectType: ProjectTypology | null;
+  typologySelection: TypologySelection;
+  lastSavedAt: number | null;
+}
+
+function readInitialTheme(): ThemeMode {
+  try {
+    const saved = localStorage.getItem(STORAGE_THEME_KEY);
+    if (saved === 'light' || saved === 'dark') return saved;
+  } catch {
+    // ignore storage access issues
+  }
+  return 'dark';
+}
+
+function readInitialLang(): Language {
+  try {
+    const saved = localStorage.getItem(STORAGE_LANG_KEY);
+    if (saved === 'ar' || saved === 'en') return saved;
+  } catch {
+    // ignore storage access issues
+  }
+  return 'ar';
+}
+
+function readInitialDraft(): SavedDraftState {
+  try {
+    const raw = localStorage.getItem(STORAGE_DRAFT_KEY);
+    if (!raw) {
+      return {
+        boqItems: [],
+        processedFiles: [],
+        queuedFiles: [],
+        failedPages: [],
+        aiProjectType: null,
+        typologySelection: 'auto',
+        lastSavedAt: null,
+      };
+    }
+    const parsed = JSON.parse(raw) as Partial<SavedDraftState>;
+    const rawQueued = Array.isArray(parsed.queuedFiles)
+      ? parsed.queuedFiles
+      : [];
+    const normalizedQueued: QueuedPdfFile[] = rawQueued.map((qf) => ({
+      ...qf,
+      status: qf.status === 'processing' ? 'paused' : qf.status || 'queued',
+    }));
+
+    return {
+      boqItems: Array.isArray(parsed.boqItems) ? parsed.boqItems : [],
+      processedFiles: Array.isArray(parsed.processedFiles)
+        ? parsed.processedFiles
+        : [],
+      queuedFiles: normalizedQueued,
+      failedPages: Array.isArray(parsed.failedPages) ? parsed.failedPages : [],
+      aiProjectType:
+        parsed.aiProjectType === 'villa' ||
+        parsed.aiProjectType === 'warehouse' ||
+        parsed.aiProjectType === 'boundary_only'
+          ? parsed.aiProjectType
+          : null,
+      typologySelection:
+        parsed.typologySelection === 'villa' ||
+        parsed.typologySelection === 'warehouse' ||
+        parsed.typologySelection === 'boundary_only'
+          ? parsed.typologySelection
+          : 'auto',
+      lastSavedAt:
+        typeof parsed.lastSavedAt === 'number' ? parsed.lastSavedAt : null,
+    };
+  } catch {
+    return {
+      boqItems: [],
+      processedFiles: [],
+      queuedFiles: [],
+      failedPages: [],
+      aiProjectType: null,
+      typologySelection: 'auto',
+      lastSavedAt: null,
+    };
+  }
+}
+
+function createDefaultExpandedMap(items: BoqItem[] = []): Record<string, boolean> {
+  const initial: Record<string, boolean> = {};
+  const populated = new Set(items.map((it) => it.categoryId));
+  BOQ_CATEGORIES.forEach((c) => {
+    initial[c.id] = populated.has(c.id);
+  });
+  return initial;
+}
+
+export default function App() {
+  const initialDraft = useMemo(() => readInitialDraft(), []);
+
+  const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
+  const [lang, setLang] = useState<Language>(readInitialLang);
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('boq');
+
+  const [boqItems, setBoqItems] = useState<BoqItem[]>(initialDraft.boqItems);
+  const [processedFiles, setProcessedFiles] = useState<ProcessedPdfFile[]>(
+    initialDraft.processedFiles
+  );
+  const [queuedFiles, setQueuedFiles] = useState<QueuedPdfFile[]>(
+    initialDraft.queuedFiles
+  );
+  const [failedPages, setFailedPages] = useState<FailedPdfPage[]>(
+    initialDraft.failedPages
+  );
+  const [aiProjectType, setAiProjectType] = useState<ProjectTypology | null>(
+    initialDraft.aiProjectType
+  );
+  const [typologySelection, setTypologySelection] =
+    useState<TypologySelection>(initialDraft.typologySelection);
+  const [lastSavedAt, setLastSavedAt] = useState<number | null>(
+    initialDraft.lastSavedAt
+  );
+
+  const [expandedCategories, setExpandedCategories] = useState<
+    Record<string, boolean>
+  >(() => createDefaultExpandedMap(initialDraft.boqItems));
+  const [selectedBoqItemId, setSelectedBoqItemId] = useState<string | null>(null);
+  const [focusRequestKey, setFocusRequestKey] = useState(0);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
+
+  const boqItemsRef = useRef<BoqItem[]>(boqItems);
+  boqItemsRef.current = boqItems;
+
+  const resolvedTypology = useMemo<ProjectTypology>(() => {
+    if (typologySelection !== 'auto') return typologySelection;
+    return inferProjectTypology(boqItems, aiProjectType);
+  }, [typologySelection, boqItems, aiProjectType]);
+
+  // Persist local draft automatically (BOQ items, queue list, progress, failed pages)
+  useEffect(() => {
+    if (
+      boqItems.length === 0 &&
+      processedFiles.length === 0 &&
+      queuedFiles.length === 0 &&
+      failedPages.length === 0 &&
+      lastSavedAt === null
+    ) {
+      return;
+    }
+    const now = Date.now();
+    const lightweightFailedPages: FailedPdfPage[] = failedPages.map(
+      ({ singlePagePdfBytes: _bytes, payloadBase64: _b64, ...rest }) => rest
+    );
+    const payload: SavedDraftState = {
+      boqItems,
+      processedFiles,
+      queuedFiles,
+      failedPages: lightweightFailedPages,
+      aiProjectType,
+      typologySelection,
+      lastSavedAt: now,
+    };
+    try {
+      localStorage.setItem(STORAGE_DRAFT_KEY, JSON.stringify(payload));
+      setLastSavedAt(now);
+    } catch {
+      // Fallback without failedPages if quota is tight
+      try {
+        localStorage.setItem(
+          STORAGE_DRAFT_KEY,
+          JSON.stringify({ ...payload, failedPages: [] })
+        );
+        setLastSavedAt(now);
+      } catch {
+        // ignore storage quota limits cleanly
+      }
+    }
+  }, [boqItems, processedFiles, queuedFiles, failedPages, aiProjectType, typologySelection]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    try {
+      localStorage.setItem(STORAGE_THEME_KEY, theme);
+    } catch {
+      // ignore
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.lang = lang;
+    root.dir = lang === 'ar' ? 'rtl' : 'ltr';
+    try {
+      localStorage.setItem(STORAGE_LANG_KEY, lang);
+    } catch {
+      // ignore
+    }
+  }, [lang]);
+
+  const handleCommitPageResult = useCallback((payload: CommitPagePayload) => {
+    const currentItems = boqItemsRef.current;
+    const { merged, addedCount, conflictsDetected } = mergeExtractedBoqItems(
+      currentItems,
+      payload.extractedItems,
+      payload.fileName,
+      payload.discipline
+    );
+
+    boqItemsRef.current = merged;
+    setBoqItems(merged);
+    setAiProjectType(inferProjectTypology(merged));
+
+    const touchedCats = Array.from(
+      new Set(
+        merged
+          .filter(
+            (i) =>
+              i.sourceFile.fileName === payload.fileName &&
+              i.sourceFile.pageNumber === payload.pageNumber
+          )
+          .map((i) => i.categoryId)
+      )
+    );
+
+    if (touchedCats.length > 0) {
+      setExpandedCategories((prev) => {
+        const next = { ...prev };
+        touchedCats.forEach((cid) => {
+          next[cid] = true;
+        });
+        return next;
+      });
+    }
+
+    setProcessedFiles((prev) => {
+      const idx = prev.findIndex((f) => f.id === payload.fileId);
+      if (idx === -1) {
+        const entry: ProcessedPdfFile = {
+          id: payload.fileId,
+          fileName: payload.fileName,
+          sizeBytes: payload.sizeBytes,
+          discipline: payload.discipline,
+          extractedCount: addedCount,
+          conflictsDetected,
+          processedAt: Date.now(),
+          totalPages: payload.totalPages,
+          completedPages: 1,
+        };
+        return [entry, ...prev];
+      }
+
+      return prev.map((f, i) =>
+        i === idx
+          ? {
+              ...f,
+              extractedCount: f.extractedCount + addedCount,
+              conflictsDetected: f.conflictsDetected + conflictsDetected,
+              completedPages: Math.min(
+                payload.totalPages,
+                (f.completedPages ?? 0) + 1
+              ),
+              processedAt: Date.now(),
+            }
+          : f
+      );
+    });
+  }, []);
+
+  const handleRecordFailedPage = useCallback((page: FailedPdfPage) => {
+    setFailedPages((prev) => {
+      const existsIdx = prev.findIndex((p) => p.id === page.id);
+      if (existsIdx !== -1) {
+        return prev.map((p, idx) => (idx === existsIdx ? page : p));
+      }
+      return [...prev, page];
+    });
+  }, []);
+
+  const handleRemoveFailedPage = useCallback((failedPageId: string) => {
+    setFailedPages((prev) => prev.filter((p) => p.id !== failedPageId));
+  }, []);
+
+  const handleRemoveQueuedFile = useCallback((fileId: string) => {
+    setQueuedFiles((prev) => prev.filter((f) => f.id !== fileId));
+    void deleteQueuedPdfBytes(fileId);
+  }, []);
+
+  const handleUpdateQuantity = (itemId: string, quantity: number) => {
+    setBoqItems((prev) =>
+      prev.map((item) =>
+        item.id === itemId ? { ...item, quantity } : item
+      )
+    );
+  };
+
+  const handleUpdateUnitPrice = (itemId: string, unitPrice: number) => {
+    setBoqItems((prev) =>
+      prev.map((item) => {
+        if (item.id !== itemId) return item;
+        return {
+          ...item,
+          unitPrice,
+          savedUnitPrice: unitPrice,
+          auditStatus:
+            item.conflicts.length > 0 && item.auditStatus === 'needs_audit'
+              ? 'needs_audit'
+              : 'priced',
+        };
+      })
+    );
+  };
+
+  const handleToggleResponsibility = (itemId: string) => {
+    setBoqItems((prev) =>
+      prev.map((item) => {
+        if (item.id !== itemId) return item;
+        const nextResp =
+          item.responsibility === 'priced' ? 'by_owner' : 'priced';
+        const restoredRate =
+          nextResp === 'priced' ? item.savedUnitPrice : 0;
+        return {
+          ...item,
+          responsibility: nextResp,
+          unitPrice: restoredRate,
+          auditStatus:
+            nextResp === 'by_owner'
+              ? 'by_owner'
+              : item.conflicts.length > 0
+                ? 'needs_audit'
+                : restoredRate > 0
+                  ? 'priced'
+                  : 'needs_audit',
+        };
+      })
+    );
+  };
+
+  const handleResolveAudit = (itemId: string) => {
+    setBoqItems((prev) =>
+      prev.map((item) => {
+        if (item.id !== itemId) return item;
+        return {
+          ...item,
+          auditStatus:
+            item.responsibility === 'by_owner'
+              ? 'by_owner'
+              : item.unitPrice > 0
+                ? 'priced'
+                : 'estimated',
+        };
+      })
+    );
+  };
+
+  const handleClearAll = () => {
+    boqItemsRef.current = [];
+    setBoqItems([]);
+    setProcessedFiles([]);
+    setQueuedFiles([]);
+    setFailedPages([]);
+    setAiProjectType(null);
+    setSelectedBoqItemId(null);
+    setLastSavedAt(null);
+    setExpandedCategories(createDefaultExpandedMap());
+    void clearAllQueuedPdfBytes();
+    try {
+      localStorage.removeItem(STORAGE_DRAFT_KEY);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleToggleCategory = (categoryId: string) => {
+    setExpandedCategories((prev) => ({
+      ...prev,
+      [categoryId]: !prev[categoryId],
+    }));
+  };
+
+  const handleExpandAll = (expand: boolean) => {
+    const next: Record<string, boolean> = {};
+    BOQ_CATEGORIES.forEach((c) => {
+      next[c.id] = expand;
+    });
+    setExpandedCategories(next);
+  };
+
+  const handleSelectFrom3D = (itemId: string | null, categoryId?: string) => {
+    setSelectedBoqItemId(itemId);
+    if (itemId && categoryId) {
+      setExpandedCategories((prev) => ({ ...prev, [categoryId]: true }));
+      setFocusRequestKey((k) => k + 1);
+    }
+  };
+
+  const handleOpenInTable = (itemId: string, categoryId: string) => {
+    setSelectedBoqItemId(itemId);
+    setExpandedCategories((prev) => ({ ...prev, [categoryId]: true }));
+    setFocusRequestKey((k) => k + 1);
+    if (workspaceMode === 'bim') {
+      setWorkspaceMode('split');
+    }
+  };
+
+  const handleExportExcel = () => {
+    if (boqItems.length === 0) return;
+    exportBoqToExcel(boqItems, lang);
+  };
+
+  const handleExportPdf = async () => {
+    if (boqItems.length === 0 || isExportingPdf) return;
+    setIsExportingPdf(true);
+    try {
+      await exportBoqToPdf(boqItems);
+    } finally {
+      setIsExportingPdf(false);
+    }
+  };
+
+  const t = TRANSLATIONS[lang];
+
+  return (
+    <ErrorBoundary>
+      <div className="min-h-screen flex flex-col bg-[#F8FAFC] dark:bg-[#090D16] text-slate-900 dark:text-slate-100 transition-colors duration-200">
+        <TopHeader
+          t={t}
+          lang={lang}
+          theme={theme}
+          workspaceMode={workspaceMode}
+          hasItems={boqItems.length > 0}
+          isExportingPdf={isExportingPdf}
+          onChangeMode={setWorkspaceMode}
+          onExportExcel={handleExportExcel}
+          onExportPdf={() => void handleExportPdf()}
+          onToggleTheme={() =>
+            setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))
+          }
+          onToggleLang={() =>
+            setLang((prev) => (prev === 'ar' ? 'en' : 'ar'))
+          }
+        />
+
+        <main className="flex-1 w-full max-w-[1600px] mx-auto p-4 sm:p-6 lg:p-8 flex flex-col">
+          {workspaceMode === 'boq' && (
+            <div className="flex-1">
+              <BoqPdfPanel
+                t={t}
+                lang={lang}
+                items={boqItems}
+                processedFiles={processedFiles}
+                queuedFiles={queuedFiles}
+                failedPages={failedPages}
+                lastSavedAt={lastSavedAt}
+                expandedCategories={expandedCategories}
+                selectedItemId={selectedBoqItemId}
+                focusRequestKey={focusRequestKey}
+                onToggleCategory={handleToggleCategory}
+                onExpandAll={handleExpandAll}
+                onSelectItem={(id) => setSelectedBoqItemId(id)}
+                onChangeQueuedFiles={setQueuedFiles}
+                onRemoveQueuedFile={handleRemoveQueuedFile}
+                onCommitPageResult={handleCommitPageResult}
+                onRecordFailedPage={handleRecordFailedPage}
+                onRemoveFailedPage={handleRemoveFailedPage}
+                onUpdateQuantity={handleUpdateQuantity}
+                onUpdateUnitPrice={handleUpdateUnitPrice}
+                onToggleResponsibility={handleToggleResponsibility}
+                onResolveAudit={handleResolveAudit}
+                onClearAll={handleClearAll}
+              />
+            </div>
+          )}
+
+          {workspaceMode === 'bim' && (
+            <div className="flex-1 min-h-[600px] flex flex-col">
+              <BimViewport
+                t={t}
+                lang={lang}
+                theme={theme}
+                items={boqItems}
+                typologySelection={typologySelection}
+                resolvedTypology={resolvedTypology}
+                selectedItemId={selectedBoqItemId}
+                onChangeTypology={setTypologySelection}
+                onSelectBoqItem={handleSelectFrom3D}
+                onOpenBoqItem={handleOpenInTable}
+              />
+            </div>
+          )}
+
+          {workspaceMode === 'split' && (
+            <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+              <div className="lg:col-span-6 flex flex-col">
+                <BoqPdfPanel
+                  t={t}
+                  lang={lang}
+                  compact
+                  items={boqItems}
+                  processedFiles={processedFiles}
+                  queuedFiles={queuedFiles}
+                  failedPages={failedPages}
+                  lastSavedAt={lastSavedAt}
+                  expandedCategories={expandedCategories}
+                  selectedItemId={selectedBoqItemId}
+                  focusRequestKey={focusRequestKey}
+                  onToggleCategory={handleToggleCategory}
+                  onExpandAll={handleExpandAll}
+                  onSelectItem={(id) => setSelectedBoqItemId(id)}
+                  onChangeQueuedFiles={setQueuedFiles}
+                  onRemoveQueuedFile={handleRemoveQueuedFile}
+                  onCommitPageResult={handleCommitPageResult}
+                  onRecordFailedPage={handleRecordFailedPage}
+                  onRemoveFailedPage={handleRemoveFailedPage}
+                  onUpdateQuantity={handleUpdateQuantity}
+                  onUpdateUnitPrice={handleUpdateUnitPrice}
+                  onToggleResponsibility={handleToggleResponsibility}
+                  onResolveAudit={handleResolveAudit}
+                  onClearAll={handleClearAll}
+                />
+              </div>
+              <div className="lg:col-span-6 min-h-[560px] flex flex-col">
+                <BimViewport
+                  t={t}
+                  lang={lang}
+                  theme={theme}
+                  items={boqItems}
+                  typologySelection={typologySelection}
+                  resolvedTypology={resolvedTypology}
+                  selectedItemId={selectedBoqItemId}
+                  onChangeTypology={setTypologySelection}
+                  onSelectBoqItem={handleSelectFrom3D}
+                  onOpenBoqItem={handleOpenInTable}
+                />
+              </div>
+            </div>
+          )}
+        </main>
+      </div>
+    </ErrorBoundary>
+  );
+}

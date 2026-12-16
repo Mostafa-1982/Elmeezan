@@ -1,0 +1,218 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Global Hardened Primitives
+    // =========================================================================
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    // =========================================================================
+    // Entity Validation Blueprints (Anti-Update-Gap)
+    // =========================================================================
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 100
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidColumnDef(col) {
+      return col is map
+        && col.keys().hasAll(['key', 'label', 'type'])
+        && col.keys().hasOnly(['key', 'label', 'type', 'required'])
+        && col.key is string
+        && col.key.size() >= 1
+        && col.key.size() <= 40
+        && col.key.matches('^[a-zA-Z0-9_]+$')
+        && col.label is string
+        && col.label.size() >= 1
+        && col.label.size() <= 60
+        && col.type in ['text', 'number', 'date', 'status', 'email']
+        && (!('required' in col) || col.required is bool);
+    }
+
+    function isValidDataTable(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'icon', 'columns', 'recordCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'description', 'icon', 'columns', 'recordCount', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && (!('description' in data) || (data.description is string && data.description.size() <= 240))
+        && data.icon in ['table', 'users', 'briefcase', 'package', 'layers', 'file-text']
+        && data.columns is list
+        && data.columns.size() >= 1
+        && data.columns.size() <= 12
+        && isValidColumnDef(data.columns[0])
+        && data.recordCount is int
+        && data.recordCount >= 0
+        && data.recordCount <= 100000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDataRecord(data, tableId) {
+      return data.keys().hasAll(['ownerId', 'tableId', 'title', 'status', 'cells', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'tableId', 'title', 'status', 'cells', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.tableId is string
+        && isValidId(data.tableId)
+        && data.tableId == tableId
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 160
+        && data.status in ['active', 'pending', 'completed', 'archived']
+        && data.cells is map
+        && data.cells.size() <= 12
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // Collection Rules
+    // =========================================================================
+
+    // 1. Private User Profiles (PII Isolated)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 2. Database Tables (/tables/{tableId})
+    match /tables/{tableId} {
+      allow get: if isSignedIn()
+        && isValidId(tableId)
+        && existing().ownerId == request.auth.uid;
+
+      allow list: if isSignedIn()
+        && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(tableId)
+        && isValidDataTable(incoming())
+        && incoming().recordCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(tableId)
+        && existing().ownerId == request.auth.uid
+        && isValidDataTable(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update table metadata or columns
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'icon', 'columns', 'updatedAt'])
+          ||
+          // Action: Atomic recordCount sync during record add/delete batch
+          incoming().diff(existing()).affectedKeys().hasOnly(['recordCount', 'updatedAt'])
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(tableId)
+        && existing().ownerId == request.auth.uid;
+
+      // 3. Table Records Subcollection (/tables/{tableId}/records/{recordId})
+      match /records/{recordId} {
+        allow get: if isSignedIn()
+          && isValidId(tableId)
+          && isValidId(recordId)
+          && existing().ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/tables/$(tableId)).data.ownerId == request.auth.uid;
+
+        allow list: if isSignedIn()
+          && isValidId(tableId)
+          && existing().ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/tables/$(tableId)).data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(tableId)
+          && isValidId(recordId)
+          && isValidDataRecord(incoming(), tableId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/tables/$(tableId))
+          && get(/databases/$(database)/documents/tables/$(tableId)).data.ownerId == request.auth.uid;
+
+        allow update: if isVerifiedUser()
+          && isValidId(tableId)
+          && isValidId(recordId)
+          && existing().ownerId == request.auth.uid
+          && existing().status != 'archived'
+          && isValidDataRecord(incoming(), tableId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().tableId == existing().tableId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'status', 'cells', 'updatedAt'])
+          && get(/databases/$(database)/documents/tables/$(tableId)).data.ownerId == request.auth.uid;
+
+        allow delete: if isVerifiedUser()
+          && isValidId(tableId)
+          && isValidId(recordId)
+          && existing().ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/tables/$(tableId)).data.ownerId == request.auth.uid;
+      }
+    }
+  }
+}
