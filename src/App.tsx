@@ -34,7 +34,6 @@ import { exportBoqToExcel, exportBoqToPdf } from './services/reportExport';
 import {
   BOQ_CATEGORIES,
   ensureAll16SectionsPopulated,
-  inferProjectTypology,
   isLumpSumDuplicateExempt,
   mergeExtractedBoqItems,
   roundZoneQty,
@@ -44,9 +43,7 @@ import {
   type FailedPdfPage,
   type ProcessedPdfFile,
   type ProjectMetadata,
-  type ProjectTypology,
   type QueuedPdfFile,
-  type TypologySelection,
 } from './types/boq';
 
 const STORAGE_THEME_KEY = 'almeezan_theme';
@@ -65,8 +62,6 @@ interface SavedDraftState {
   queuedFiles: QueuedPdfFile[];
   failedPages: FailedPdfPage[];
   projectMetadata: ProjectMetadata;
-  aiProjectType: ProjectTypology | null;
-  typologySelection: TypologySelection;
   lastSavedAt: number | null;
 }
 
@@ -100,8 +95,6 @@ function readInitialDraft(): SavedDraftState {
         queuedFiles: [],
         failedPages: [],
         projectMetadata: { ...EMPTY_PROJECT_METADATA },
-        aiProjectType: null,
-        typologySelection: 'auto',
         lastSavedAt: null,
       };
     }
@@ -143,18 +136,6 @@ function readInitialDraft(): SavedDraftState {
       queuedFiles: normalizedQueued,
       failedPages: Array.isArray(parsed.failedPages) ? parsed.failedPages : [],
       projectMetadata,
-      aiProjectType:
-        parsed.aiProjectType === 'villa' ||
-        parsed.aiProjectType === 'warehouse' ||
-        parsed.aiProjectType === 'boundary_only'
-          ? parsed.aiProjectType
-          : null,
-      typologySelection:
-        parsed.typologySelection === 'villa' ||
-        parsed.typologySelection === 'warehouse' ||
-        parsed.typologySelection === 'boundary_only'
-          ? parsed.typologySelection
-          : 'auto',
       lastSavedAt:
         typeof parsed.lastSavedAt === 'number' ? parsed.lastSavedAt : null,
     };
@@ -165,8 +146,6 @@ function readInitialDraft(): SavedDraftState {
       queuedFiles: [],
       failedPages: [],
       projectMetadata: { ...EMPTY_PROJECT_METADATA },
-      aiProjectType: null,
-      typologySelection: 'auto',
       lastSavedAt: null,
     };
   }
@@ -201,11 +180,6 @@ export default function App() {
   const [projectMetadata, setProjectMetadata] = useState<ProjectMetadata>(
     initialDraft.projectMetadata
   );
-  const [aiProjectType, setAiProjectType] = useState<ProjectTypology | null>(
-    initialDraft.aiProjectType
-  );
-  const [typologySelection, setTypologySelection] =
-    useState<TypologySelection>(initialDraft.typologySelection);
   const [lastSavedAt, setLastSavedAt] = useState<number | null>(
     initialDraft.lastSavedAt
   );
@@ -219,11 +193,6 @@ export default function App() {
 
   const boqItemsRef = useRef<BoqItem[]>(boqItems);
   boqItemsRef.current = boqItems;
-
-  const resolvedTypology = useMemo<ProjectTypology>(() => {
-    if (typologySelection !== 'auto') return typologySelection;
-    return inferProjectTypology(boqItems, aiProjectType);
-  }, [typologySelection, boqItems, aiProjectType]);
 
   // Persist local draft automatically (BOQ items, project metadata, queue list, progress, failed pages)
   useEffect(() => {
@@ -251,8 +220,6 @@ export default function App() {
       queuedFiles,
       failedPages: lightweightFailedPages,
       projectMetadata,
-      aiProjectType,
-      typologySelection,
       lastSavedAt: now,
     };
     try {
@@ -270,7 +237,7 @@ export default function App() {
         // ignore storage quota limits cleanly
       }
     }
-  }, [boqItems, processedFiles, queuedFiles, failedPages, projectMetadata, aiProjectType, typologySelection]);
+  }, [boqItems, processedFiles, queuedFiles, failedPages, projectMetadata]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -309,7 +276,6 @@ export default function App() {
     const hydratedMerged = hydrateManualBoxesIntoItems(merged);
     boqItemsRef.current = hydratedMerged;
     setBoqItems(hydratedMerged);
-    setAiProjectType(inferProjectTypology(hydratedMerged));
 
     const touchedCats = Array.from(
       new Set(
@@ -553,7 +519,19 @@ export default function App() {
             dimensionFormula: nextFormula,
             quantitySource: 'بُعد مكتوب' as const,
             missingDimensionNote: undefined,
+            pendingDepthPrompt: false,
             possibleDuplicate: false,
+            governingPriority: 1 as const,
+            zoneSources: {
+              ...(item.zoneSources || {}),
+              [zone]: {
+                fileName: sourceBox.fileName,
+                pageNumber: sourceBox.page,
+                discipline: item.discipline,
+                quantitySource: 'بُعد مكتوب' as const,
+                governingPriority: 1 as const,
+              },
+            },
             auditStatus:
               item.responsibility === 'by_owner'
                 ? ('by_owner' as const)
@@ -566,7 +544,6 @@ export default function App() {
 
         boqItemsRef.current = updatedList;
         setBoqItems(updatedList);
-        setAiProjectType(inferProjectTypology(updatedList));
         setSelectedBoqItemId(existingTarget.id);
         setExpandedCategories((prev) => ({
           ...prev,
@@ -607,6 +584,16 @@ export default function App() {
         dimensionFormula: formulaSegment,
         quantitySource: 'بُعد مكتوب',
         possibleDuplicate: false,
+        governingPriority: 1,
+        zoneSources: {
+          [zone]: {
+            fileName: sourceBox.fileName,
+            pageNumber: sourceBox.page,
+            discipline: 'architectural',
+            quantitySource: 'بُعد مكتوب',
+            governingPriority: 1,
+          },
+        },
         isSectionPlaceholder: false,
         psPcRate: ref.psRate,
         unitPrice,
@@ -631,11 +618,48 @@ export default function App() {
       );
       boqItemsRef.current = populated;
       setBoqItems(populated);
-      setAiProjectType(inferProjectTypology(populated));
       setSelectedBoqItemId(newId);
       setExpandedCategories((prev) => ({ ...prev, [ref.categoryId]: true }));
       setFocusRequestKey((k) => k + 1);
       return { itemId: newId, categoryId: ref.categoryId };
+    },
+    []
+  );
+
+  const handleApplyExcavationDepth = useCallback(
+    (itemId: string, depthMeters: number, targetZone: BoqZoneKey = 'mainBuilding') => {
+      if (!Number.isFinite(depthMeters) || depthMeters <= 0) return;
+      const cleanDepth = Math.round(depthMeters * 1000) / 1000;
+      setBoqItems((prev) =>
+        prev.map((item) => {
+          if (item.id !== itemId) return item;
+          const area = item.extractedAreaSqm;
+          if (!area || area <= 0) return item;
+          const volume = roundZoneQty(area * cleanDepth);
+          const nextZones = {
+            mainBuilding: targetZone === 'mainBuilding' ? volume : 0,
+            annexes: targetZone === 'annexes' ? volume : 0,
+            boundaryWall: targetZone === 'boundaryWall' ? volume : 0,
+          };
+          return {
+            ...item,
+            quantity: volume,
+            zones: nextZones,
+            dimensionFormula: `${area.toFixed(2)} م2 × ${cleanDepth.toFixed(2)} م = ${volume.toFixed(2)} م3`,
+            quantitySource: 'بُعد مكتوب',
+            missingDimensionNote: undefined,
+            pendingDepthPrompt: false,
+            possibleDuplicate: false,
+            governingPriority: 1,
+            auditStatus:
+              item.responsibility === 'by_owner'
+                ? 'by_owner'
+                : item.unitPrice > 0
+                  ? 'priced'
+                  : 'estimated',
+          };
+        })
+      );
     },
     []
   );
@@ -707,7 +731,6 @@ export default function App() {
     setQueuedFiles([]);
     setFailedPages([]);
     setProjectMetadata({ ...EMPTY_PROJECT_METADATA });
-    setAiProjectType(null);
     setSelectedBoqItemId(null);
     setLastSavedAt(null);
     setExpandedCategories(createDefaultExpandedMap());
@@ -812,9 +835,6 @@ export default function App() {
                 selectedItemId={selectedBoqItemId}
                 focusRequestKey={focusRequestKey}
                 projectMetadata={projectMetadata}
-                typologySelection={typologySelection}
-                resolvedTypology={resolvedTypology}
-                onChangeTypology={setTypologySelection}
                 onChangeProjectMetadata={setProjectMetadata}
                 onToggleCategory={handleToggleCategory}
                 onExpandAll={handleExpandAll}
@@ -829,6 +849,7 @@ export default function App() {
                 onAddManualSourceBox={handleAddManualSourceBox}
                 onDeleteSourceBox={handleDeleteSourceBox}
                 onApplyPdfMeasurement={handleApplyPdfMeasurement}
+                onApplyExcavationDepth={handleApplyExcavationDepth}
                 onUpdateUnitPrice={handleUpdateUnitPrice}
                 onToggleResponsibility={handleToggleResponsibility}
                 onResolveAudit={handleResolveAudit}
@@ -844,10 +865,7 @@ export default function App() {
                 lang={lang}
                 theme={theme}
                 items={boqItems}
-                typologySelection={typologySelection}
-                resolvedTypology={resolvedTypology}
                 selectedItemId={selectedBoqItemId}
-                onChangeTypology={setTypologySelection}
                 onSelectBoqItem={handleSelectFrom3D}
                 onOpenBoqItem={handleOpenInTable}
               />
@@ -871,9 +889,6 @@ export default function App() {
                   selectedItemId={selectedBoqItemId}
                   focusRequestKey={focusRequestKey}
                   projectMetadata={projectMetadata}
-                  typologySelection={typologySelection}
-                  resolvedTypology={resolvedTypology}
-                  onChangeTypology={setTypologySelection}
                   onChangeProjectMetadata={setProjectMetadata}
                   onToggleCategory={handleToggleCategory}
                   onExpandAll={handleExpandAll}
@@ -888,6 +903,7 @@ export default function App() {
                   onAddManualSourceBox={handleAddManualSourceBox}
                   onDeleteSourceBox={handleDeleteSourceBox}
                   onApplyPdfMeasurement={handleApplyPdfMeasurement}
+                  onApplyExcavationDepth={handleApplyExcavationDepth}
                   onUpdateUnitPrice={handleUpdateUnitPrice}
                   onToggleResponsibility={handleToggleResponsibility}
                   onResolveAudit={handleResolveAudit}
@@ -900,10 +916,7 @@ export default function App() {
                   lang={lang}
                   theme={theme}
                   items={boqItems}
-                  typologySelection={typologySelection}
-                  resolvedTypology={resolvedTypology}
                   selectedItemId={selectedBoqItemId}
-                  onChangeTypology={setTypologySelection}
                   onSelectBoqItem={handleSelectFrom3D}
                   onOpenBoqItem={handleOpenInTable}
                 />

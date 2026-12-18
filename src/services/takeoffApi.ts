@@ -1,9 +1,11 @@
 import type {
   BoqItem,
+  BoqZoneKey,
   EngineeringDiscipline,
   ExtractedPdfItemPayload,
 } from '../types/boq';
 import { renderSinglePagePdfToPngBase64 } from './pdfSplitter';
+import type { ShxTableCropPayload } from './pdfVectorText';
 
 export interface AnalyzePageResponse {
   detectedDiscipline: EngineeringDiscipline;
@@ -20,6 +22,10 @@ export interface AnalyzePageParams {
   payloadBase64: string;
   payloadMimeType: 'application/pdf' | 'image/png';
   singlePagePdfBytes?: Uint8Array;
+  vectorTextSummary?: string;
+  titleBlockHint?: string;
+  zoneHint?: BoqZoneKey | null;
+  shxTableCrops?: ShxTableCropPayload[];
   existingItems: BoqItem[];
   signal?: AbortSignal;
   onRetryScheduled?: (info: {
@@ -138,6 +144,10 @@ async function postSinglePageOnce(params: {
   disciplineHint: EngineeringDiscipline;
   payloadBase64: string;
   payloadMimeType: 'application/pdf' | 'image/png';
+  vectorTextSummary?: string;
+  titleBlockHint?: string;
+  zoneHint?: BoqZoneKey | null;
+  shxTableCrops?: ShxTableCropPayload[];
   existingItemsSummary: Array<{
     canonicalKey: string;
     nameAr: string;
@@ -179,6 +189,10 @@ async function postSinglePageOnce(params: {
         disciplineHint: params.disciplineHint,
         payloadBase64: params.payloadBase64,
         payloadMimeType: params.payloadMimeType,
+        vectorTextSummary: params.vectorTextSummary,
+        titleBlockHint: params.titleBlockHint,
+        zoneHint: params.zoneHint,
+        shxTableCrops: params.shxTableCrops,
         existingItemsSummary: params.existingItemsSummary,
       }),
     });
@@ -273,6 +287,10 @@ export async function analyzeSinglePageWithRetry(
         disciplineHint: params.disciplineHint,
         payloadBase64: currentBase64,
         payloadMimeType: currentMime,
+        vectorTextSummary: params.vectorTextSummary,
+        titleBlockHint: params.titleBlockHint,
+        zoneHint: params.zoneHint,
+        shxTableCrops: params.shxTableCrops,
         existingItemsSummary,
         signal: params.signal,
       });

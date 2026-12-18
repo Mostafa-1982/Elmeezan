@@ -1,7 +1,11 @@
 import { PDFDocument } from 'pdf-lib';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import type { PdfCompressionMode } from '../types/boq';
+import type { BoqZoneKey, PdfCompressionMode } from '../types/boq';
+import {
+  extractPageTextAndShxTableCrops,
+  type ShxTableCropPayload,
+} from './pdfVectorText';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -21,6 +25,10 @@ export interface PreparedPagePayload {
   payloadMimeType: 'application/pdf' | 'image/png';
   convertedToPng: boolean;
   singlePagePdfBytes?: Uint8Array;
+  vectorTextSummary?: string;
+  titleBlockHint?: string;
+  zoneHint?: BoqZoneKey | null;
+  shxTableCrops?: ShxTableCropPayload[];
 }
 
 export interface PdfCompressionSummary {
@@ -473,14 +481,55 @@ export async function prepareSinglePagePayload(
     addDefaultPage: false,
   });
 
+  // Extract spatial PDF vector text, Title Block zone identity, and high-contrast grayscale SHX table crops
+  let vectorTextSummary: string | undefined;
+  let titleBlockHint: string | undefined;
+  let zoneHint: BoqZoneKey | null | undefined;
+  let shxTableCrops: ShxTableCropPayload[] | undefined;
+
+  try {
+    const textCtx = await extractPageTextAndShxTableCrops(singleBytes);
+    vectorTextSummary = textCtx.vectorTextSummary || undefined;
+    titleBlockHint = textCtx.titleBlockHint;
+    zoneHint = textCtx.zoneHint;
+    if (textCtx.shxTableCrops.length > 0) {
+      shxTableCrops = textCtx.shxTableCrops;
+    }
+  } catch {
+    // Non-fatal fallback: continue with pure visual/PDF payload
+  }
+
+  const trimCropsToBudget = (
+    mainBase64Len: number,
+    crops?: ShxTableCropPayload[]
+  ): ShxTableCropPayload[] | undefined => {
+    if (!crops || crops.length === 0) return undefined;
+    const kept: ShxTableCropPayload[] = [];
+    let runningB64 = mainBase64Len;
+    // Keep total JSON body safely under Express 16 MB / gateway ~11 MB ceiling
+    const MAX_TOTAL_B64_CHARS = 10_500_000;
+    for (const crop of crops.slice(0, 2)) {
+      if (runningB64 + crop.imageBase64.length <= MAX_TOTAL_B64_CHARS) {
+        kept.push(crop);
+        runningB64 += crop.imageBase64.length;
+      }
+    }
+    return kept.length > 0 ? kept : undefined;
+  };
+
   if (singleBytes.byteLength <= MAX_DIRECT_PDF_PAGE_BYTES) {
+    const payloadBase64 = uint8ToBase64(singleBytes);
     return {
       pageNumber,
       totalPages: handle.totalPages,
-      payloadBase64: uint8ToBase64(singleBytes),
+      payloadBase64,
       payloadMimeType: 'application/pdf',
       convertedToPng: false,
       singlePagePdfBytes: singleBytes,
+      vectorTextSummary,
+      titleBlockHint,
+      zoneHint,
+      shxTableCrops: trimCropsToBudget(payloadBase64.length, shxTableCrops),
     };
   }
 
@@ -492,5 +541,9 @@ export async function prepareSinglePagePayload(
     payloadMimeType: 'image/png',
     convertedToPng: true,
     singlePagePdfBytes: singleBytes,
+    vectorTextSummary,
+    titleBlockHint,
+    zoneHint,
+    shxTableCrops: trimCropsToBudget(pngBase64.length, shxTableCrops),
   };
 }

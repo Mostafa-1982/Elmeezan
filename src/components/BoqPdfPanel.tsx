@@ -60,8 +60,7 @@ import {
 } from '../services/takeoffApi';
 import {
   DISCIPLINE_LABELS,
-  isLumpSumDuplicateExempt,
-  type BoqAuditStatus,
+  getCleanBoqStatusDisplay,
   type BoqItem,
   type BoqSourceBox,
   type BoqZoneKey,
@@ -71,9 +70,7 @@ import {
   type PdfProgressState,
   type ProcessedPdfFile,
   type ProjectMetadata,
-  type ProjectTypology,
   type QueuedPdfFile,
-  type TypologySelection,
 } from '../types/boq';
 import { BoqCategoryAccordion, formatAed } from './BoqCategoryAccordion';
 import {
@@ -107,9 +104,6 @@ interface BoqPdfPanelProps {
   selectedItemId?: string | null;
   focusRequestKey?: number;
   projectMetadata: ProjectMetadata;
-  typologySelection: TypologySelection;
-  resolvedTypology: ProjectTypology;
-  onChangeTypology: (selection: TypologySelection) => void;
   onChangeProjectMetadata: (next: ProjectMetadata) => void;
   onToggleCategory: (categoryId: string) => void;
   onExpandAll: (expand: boolean) => void;
@@ -130,13 +124,18 @@ interface BoqPdfPanelProps {
   onApplyPdfMeasurement: (
     payload: ApplyPdfMeasurementPayload
   ) => { itemId: string; categoryId: string } | void;
+  onApplyExcavationDepth?: (
+    itemId: string,
+    depthMeters: number,
+    targetZone?: BoqZoneKey
+  ) => void;
   onUpdateUnitPrice: (itemId: string, unitPrice: number) => void;
   onToggleResponsibility: (itemId: string) => void;
   onResolveAudit: (itemId: string) => void;
   onClearAll: () => void;
 }
 
-type FilterOption = 'all' | 'needs_review' | BoqAuditStatus;
+type FilterOption = 'all' | 'active' | 'needs_review' | 'by_owner';
 
 const DISCIPLINE_OPTIONS: EngineeringDiscipline[] = [
   'general',
@@ -191,9 +190,6 @@ export function BoqPdfPanel({
   selectedItemId = null,
   focusRequestKey = 0,
   projectMetadata,
-  typologySelection,
-  resolvedTypology,
-  onChangeTypology,
   onChangeProjectMetadata,
   onToggleCategory,
   onExpandAll,
@@ -208,6 +204,7 @@ export function BoqPdfPanel({
   onAddManualSourceBox,
   onDeleteSourceBox,
   onApplyPdfMeasurement,
+  onApplyExcavationDepth,
   onUpdateUnitPrice,
   onToggleResponsibility,
   onResolveAudit,
@@ -332,7 +329,7 @@ export function BoqPdfPanel({
     if (!selectedItemId || focusRequestKey === 0) return;
     const target = items.find((it) => it.id === selectedItemId);
     if (!target) return;
-    if (activeFilter !== 'all' && target.auditStatus !== activeFilter) {
+    if (activeFilter !== 'all') {
       setActiveFilter('all');
     }
     if (searchQuery.trim().length > 0) {
@@ -361,32 +358,30 @@ export function BoqPdfPanel({
     let internalPaintQty = 0;
     const counts: Record<FilterOption, number> = {
       all: items.length,
+      active: 0,
       needs_review: 0,
-      needs_audit: 0,
-      estimated: 0,
       by_owner: 0,
-      priced: 0,
     };
 
     for (const item of items) {
       if (item.responsibility !== 'by_owner') {
         sub += item.quantity * item.unitPrice;
       }
-      const lsExempt = isLumpSumDuplicateExempt(item.unit, item.quantity);
-      if (!lsExempt) {
-        conflicts += item.conflicts.length;
+      if (item.quantity > 0) {
+        counts.active += 1;
       }
-      counts[item.auditStatus] = (counts[item.auditStatus] || 0) + 1;
+      const clean = getCleanBoqStatusDisplay(item, lang);
+      if (clean.tone === 'by_owner') {
+        counts.by_owner += 1;
+      }
+      if (clean.tone === 'conflict') {
+        conflicts += 1;
+        possibleDuplicates += 1;
+      } else if (clean.tone === 'missing_dim') {
+        needsAudit += 1;
+      }
 
-      const isDup =
-        !lsExempt &&
-        Boolean(
-          item.possibleDuplicate ||
-            (item.conflicts.length > 0 && item.auditStatus === 'needs_audit')
-        );
-      if (item.auditStatus === 'needs_audit') needsAudit++;
-      if (isDup) possibleDuplicates++;
-      if (item.auditStatus === 'needs_audit' || isDup) {
+      if (clean.tone === 'missing_dim' || clean.tone === 'conflict') {
         pendingReview++;
       }
 
@@ -426,23 +421,20 @@ export function BoqPdfPanel({
         internalPlasterQty > 0 && internalPaintQty === 0,
       filterCounts: counts,
     };
-  }, [items]);
+  }, [items, lang]);
 
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return items.filter((item) => {
-      const isDup =
-        !isLumpSumDuplicateExempt(item.unit, item.quantity) &&
-        Boolean(
-          item.possibleDuplicate ||
-            (item.conflicts.length > 0 && item.auditStatus === 'needs_audit')
-        );
-      if (activeFilter === 'needs_review') {
-        if (item.auditStatus !== 'needs_audit' && !isDup) {
+      const clean = getCleanBoqStatusDisplay(item, lang);
+      if (activeFilter === 'active') {
+        if (item.quantity <= 0) return false;
+      } else if (activeFilter === 'needs_review') {
+        if (clean.tone !== 'missing_dim' && clean.tone !== 'conflict') {
           return false;
         }
-      } else if (activeFilter !== 'all' && item.auditStatus !== activeFilter) {
-        return false;
+      } else if (activeFilter === 'by_owner') {
+        if (clean.tone !== 'by_owner') return false;
       }
       if (!q) return true;
       return (
@@ -453,7 +445,7 @@ export function BoqPdfPanel({
         item.sourceFile.fileName.toLowerCase().includes(q)
       );
     });
-  }, [items, activeFilter, searchQuery]);
+  }, [items, activeFilter, searchQuery, lang]);
 
   const { totalQueuedPages, remainingQueuedPages, hasPausedFiles } =
     useMemo(() => {
@@ -968,6 +960,10 @@ export function BoqPdfPanel({
               payloadBase64: preparedPayload.payloadBase64,
               payloadMimeType: preparedPayload.payloadMimeType,
               singlePagePdfBytes: preparedPayload.singlePagePdfBytes,
+              vectorTextSummary: preparedPayload.vectorTextSummary,
+              titleBlockHint: preparedPayload.titleBlockHint,
+              zoneHint: preparedPayload.zoneHint,
+              shxTableCrops: preparedPayload.shxTableCrops,
               existingItems: itemsRef.current,
               signal: abortController.signal,
               onRetryScheduled: ({ attempt, maxRetries, delayMs }) => {
@@ -1099,6 +1095,11 @@ export function BoqPdfPanel({
     let payloadMimeType = fp.payloadMimeType;
     let singlePagePdfBytes = fp.singlePagePdfBytes;
 
+    let vectorTextSummary: string | undefined;
+    let titleBlockHint: string | undefined;
+    let zoneHint: BoqZoneKey | null = null;
+    let shxTableCrops: Awaited<ReturnType<typeof prepareSinglePagePayload>>['shxTableCrops'];
+
     // Reconstruct page payload seamlessly from in-memory handle or IndexedDB after reload
     if (!payloadBase64 || !payloadMimeType) {
       let handle = handlesRef.current.get(fp.fileId);
@@ -1127,6 +1128,10 @@ export function BoqPdfPanel({
           payloadBase64 = prepared.payloadBase64;
           payloadMimeType = prepared.payloadMimeType;
           singlePagePdfBytes = prepared.singlePagePdfBytes;
+          vectorTextSummary = prepared.vectorTextSummary;
+          titleBlockHint = prepared.titleBlockHint;
+          zoneHint = prepared.zoneHint ?? null;
+          shxTableCrops = prepared.shxTableCrops;
         } catch {
           // fall through to message below
         }
@@ -1153,6 +1158,10 @@ export function BoqPdfPanel({
           payloadBase64,
           payloadMimeType,
           singlePagePdfBytes,
+          vectorTextSummary,
+          titleBlockHint,
+          zoneHint,
+          shxTableCrops,
           existingItems: itemsRef.current,
         });
 
@@ -1219,12 +1228,11 @@ export function BoqPdfPanel({
     e.target.value = '';
   };
 
-  const filterKeys: Array<Exclude<FilterOption, 'needs_review'>> = [
+  const filterKeys: FilterOption[] = [
     'all',
-    'needs_audit',
-    'estimated',
+    'active',
+    'needs_review',
     'by_owner',
-    'priced',
   ];
 
   const progressPercent = progressState
@@ -2562,6 +2570,7 @@ export function BoqPdfPanel({
             onUpdateUnitPrice={onUpdateUnitPrice}
             onToggleResponsibility={onToggleResponsibility}
             onResolveAudit={onResolveAudit}
+            onApplyExcavationDepth={onApplyExcavationDepth}
           />
         </div>
 
@@ -2578,8 +2587,6 @@ export function BoqPdfPanel({
               activeZone={previewState.zone}
               previewMode={previewState.mode}
               queuedFiles={queuedFiles}
-              typologySelection={typologySelection}
-              resolvedTypology={resolvedTypology}
               getPdfBytesByFileName={getPdfBytesByFileName}
               onChangeZone={(zone) =>
                 setPreviewState((prev) => (prev ? { ...prev, zone } : prev))
@@ -2592,8 +2599,8 @@ export function BoqPdfPanel({
               onAddManualSourceBox={onAddManualSourceBox}
               onDeleteSourceBox={onDeleteSourceBox}
               onResolveAudit={onResolveAudit}
-              onChangeTypology={onChangeTypology}
               onAttachPdfForFileName={handleTriggerPreviewAttachPdf}
+              onApplyExcavationDepth={onApplyExcavationDepth}
               onApplyPdfMeasurement={(payload) => {
                 const res = onApplyPdfMeasurement(payload);
                 if (res && res.itemId) {

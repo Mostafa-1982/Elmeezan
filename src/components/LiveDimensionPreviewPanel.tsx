@@ -60,9 +60,7 @@ import {
   type BoqItem,
   type BoqSourceBox,
   type BoqZoneKey,
-  type ProjectTypology,
   type QueuedPdfFile,
-  type TypologySelection,
 } from '../types/boq';
 import { BimViewport } from './BimViewport';
 
@@ -104,8 +102,6 @@ interface LiveDimensionPreviewPanelProps {
   activeZone: PreviewZoneFilter;
   previewMode: PreviewMode;
   queuedFiles: QueuedPdfFile[];
-  typologySelection: TypologySelection;
-  resolvedTypology: ProjectTypology;
   getPdfBytesByFileName: (fileName: string) => Uint8Array | undefined;
   onChangeZone: (zone: PreviewZoneFilter) => void;
   onChangePreviewMode: (mode: PreviewMode) => void;
@@ -114,9 +110,13 @@ interface LiveDimensionPreviewPanelProps {
   onAddManualSourceBox: (itemId: string, box: BoqSourceBox) => void;
   onDeleteSourceBox: (itemId: string, boxId: string) => void;
   onResolveAudit: (itemId: string) => void;
-  onChangeTypology: (selection: TypologySelection) => void;
   onAttachPdfForFileName: (targetFileName: string) => void;
   onApplyPdfMeasurement: (payload: ApplyPdfMeasurementPayload) => void;
+  onApplyExcavationDepth?: (
+    itemId: string,
+    depthMeters: number,
+    targetZone?: BoqZoneKey
+  ) => void;
 }
 
 interface OverlayBoxEntry {
@@ -158,8 +158,6 @@ export function LiveDimensionPreviewPanel({
   activeZone,
   previewMode,
   queuedFiles,
-  typologySelection,
-  resolvedTypology,
   getPdfBytesByFileName,
   onChangeZone,
   onChangePreviewMode,
@@ -168,9 +166,9 @@ export function LiveDimensionPreviewPanel({
   onAddManualSourceBox,
   onDeleteSourceBox,
   onResolveAudit,
-  onChangeTypology,
   onAttachPdfForFileName,
   onApplyPdfMeasurement,
+  onApplyExcavationDepth,
 }: LiveDimensionPreviewPanelProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -228,6 +226,7 @@ export function LiveDimensionPreviewPanel({
     Array<[number, number]>
   >([]);
   const [factorInput, setFactorInput] = useState('');
+  const [excavationDepthInput, setExcavationDepthInput] = useState('');
 
   // Target BOQ Catalog Item & Zone assignment state
   const [catalogSearch, setCatalogSearch] = useState('');
@@ -293,6 +292,7 @@ export function LiveDimensionPreviewPanel({
   // Keep target catalog selection & assign zone aligned when switching item/zone
   useEffect(() => {
     if (selectedItem) {
+      setExcavationDepthInput('');
       const catEntry = REFERENCE_BOQ_CATALOG.find(
         (c) => c.key === selectedItem.canonicalKey
       );
@@ -1269,6 +1269,62 @@ export function LiveDimensionPreviewPanel({
             );
           })}
         </div>
+
+        {/* Preserved Excavation Area -> Depth Input Bar (Section 02 when depth missing on drawing) */}
+        {selectedItem?.pendingDepthPrompt &&
+          selectedItem.extractedAreaSqm &&
+          selectedItem.extractedAreaSqm > 0 &&
+          onApplyExcavationDepth && (
+            <div className="rounded-lg border border-amber-500/45 bg-amber-500/10 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex flex-wrap items-center gap-1.5 text-amber-900 dark:text-amber-200 font-semibold">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                <span>
+                  {lang === 'ar'
+                    ? `مساحة الحفر المستخرجة: ${selectedItem.extractedAreaSqm.toFixed(2)} م² × العمق`
+                    : `Extracted Excavation Area: ${selectedItem.extractedAreaSqm.toFixed(2)} m² × Depth`}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="number"
+                  step="0.05"
+                  min="0.05"
+                  dir="ltr"
+                  value={excavationDepthInput}
+                  onChange={(e) => setExcavationDepthInput(e.target.value)}
+                  placeholder={lang === 'ar' ? 'العمق (م)' : 'Depth (m)'}
+                  className="w-24 px-2 py-1 rounded border border-amber-500/50 bg-white dark:bg-[#090D16] font-mono tabular-nums text-xs text-slate-900 dark:text-white focus:outline-none focus:border-[#C59B4E]"
+                />
+                {parseFloat(excavationDepthInput) > 0 && (
+                  <span
+                    dir="ltr"
+                    className="font-mono tabular-nums font-bold text-[#C59B4E]"
+                  >
+                    = {(selectedItem.extractedAreaSqm * parseFloat(excavationDepthInput)).toFixed(2)} m³
+                  </span>
+                )}
+                <button
+                  type="button"
+                  disabled={!(parseFloat(excavationDepthInput) > 0)}
+                  onClick={() => {
+                    const d = parseFloat(excavationDepthInput);
+                    if (d > 0) {
+                      onApplyExcavationDepth(
+                        selectedItem.id,
+                        d,
+                        activeZone === 'all' ? 'mainBuilding' : activeZone
+                      );
+                      setExcavationDepthInput('');
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[#C59B4E] text-[#090D16] hover:bg-[#b58c41] disabled:opacity-40 font-bold whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Check className="w-3 h-3" />
+                  <span>{lang === 'ar' ? 'احتساب م³' : 'Apply m³'}</span>
+                </button>
+              </div>
+            </div>
+          )}
       </div>
 
       {/* Main Preview Content */}
@@ -1279,13 +1335,10 @@ export function LiveDimensionPreviewPanel({
             lang={lang}
             theme={theme}
             items={items}
-            typologySelection={typologySelection}
-            resolvedTypology={resolvedTypology}
             selectedItemId={selectedItem.id}
             compact
             isolatedMode={bimIsolated}
             onClearIsolation={() => setBimIsolated(false)}
-            onChangeTypology={onChangeTypology}
             onSelectBoqItem={(itemId, categoryId) => {
               if (itemId && categoryId) {
                 onJumpToBoqItem(itemId, categoryId);
@@ -1567,7 +1620,14 @@ export function LiveDimensionPreviewPanel({
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-200/70 dark:border-slate-800 text-[11px]">
                   {toolMode !== 'count' ? (
                     <label className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-200 font-medium">
-                      <span>{t.boq.measure.factorLabel}:</span>
+                      <span>
+                        {targetCatalogKey === '02_excavation'
+                          ? lang === 'ar'
+                            ? 'عمق الحفر (م)'
+                            : 'Excavation Depth (m)'
+                          : t.boq.measure.factorLabel}
+                        :
+                      </span>
                       <input
                         type="number"
                         step="0.01"

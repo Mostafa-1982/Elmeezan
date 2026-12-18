@@ -8,10 +8,15 @@ import { createServer as createViteServer } from 'vite';
 import {
   APPROVED_BOQ_UNITS,
   buildServerReferencePromptGuide,
+  getCatalogEntryByKeyOrSn,
   getCatalogSnForKey,
   matchReferenceCatalogItem,
   normalizeApprovedUnit,
 } from './src/data/referenceCatalog.ts';
+import {
+  evaluateDimensionFormula,
+  extractPreservedAreaSqm,
+} from './src/services/formulaEvaluator.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -60,9 +65,14 @@ const BOQ_ARRAY_SCHEMA = {
   items: {
     type: 'object',
     properties: {
+      catalogKey: {
+        type: 'string',
+        description:
+          'Exact key from the catalog prompt guide (e.g. "04_rcc_footings_ground_beams_neck_columns", "02_excavation"). Strongly recommended for 100% locked catalog matching.',
+      },
       code: {
         type: 'string',
-        description: 'Short BOQ serial code such as "04.01", "07.1.01", or "16.02".',
+        description: 'Exact catalog SN such as "1.1", "4.3", "7.1.2", or "16.3".',
       },
       categoryId: {
         type: 'string',
@@ -73,6 +83,17 @@ const BOQ_ARRAY_SCHEMA = {
         type: 'string',
         description:
           'For section "07" only, one of "7.1" (Walls Works), "7.2" (Flooring Works), or "7.3" (False Ceiling & Gypsum Works). Empty otherwise.',
+      },
+      sheetZone: {
+        type: 'string',
+        enum: ['mainBuilding', 'annexes', 'boundaryWall'],
+        description:
+          'Building/zone identity read from the drawing Title Block (Drg. Title / Project): mainBuilding (GR VILLA / Main Building), annexes (Services Block / Pro. Gym / Maid / Guard), boundaryWall (Boundary Wall).',
+      },
+      titleBlockIdentity: {
+        type: 'string',
+        description:
+          'Exact Drg. Title / Sheet Name read from the drawing Title Block (e.g. "GR VILLA - FOUNDATION LAYOUT", "SERVICES BLOCK - FOOTING SCHEDULE").',
       },
       nameAr: {
         type: 'string',
@@ -91,12 +112,17 @@ const BOQ_ARRAY_SCHEMA = {
       quantity: {
         type: 'number',
         description:
-          'Exact calculated numeric quantity ONLY from written dimensions/schedules (equal to zones.mainBuilding + zones.annexes + zones.boundaryWall). MUST be 0 if ANY dimension is missing or unreadable.',
+          'Exact calculated numeric quantity ONLY from written dimensions/schedules (equal to zones.mainBuilding + zones.annexes + zones.boundaryWall). MUST be 0 if ANY dimension is missing or if item is non-applicable (e.g. steel roof vs RCC slab).',
+      },
+      extractedAreaSqm: {
+        type: 'number',
+        description:
+          'Optional preserved footprint area in m2 when Excavation (2.1) depth is missing from the sheet so the user can input depth directly.',
       },
       zones: {
         type: 'object',
         description:
-          'Optional 3-zone quantity breakdown so mainBuilding + annexes + boundaryWall equals quantity. General project-wide lump-sum items (like 1.1 Mobilization L.S.) put 1 in mainBuilding and 0 in annexes & boundaryWall.',
+          '3-zone quantity breakdown so mainBuilding + annexes + boundaryWall equals quantity. Assign strictly based on the sheet Title Block identity (mainBuilding vs annexes vs boundaryWall).',
         properties: {
           mainBuilding: { type: 'number' },
           annexes: { type: 'number' },
@@ -129,7 +155,7 @@ const BOQ_ARRAY_SCHEMA = {
       dimensionFormula: {
         type: 'string',
         description:
-          'Exact calculation formula with written dimensions read from the drawing (e.g., "4 قواعد × 1.80 × 1.80 × 0.50 = 6.48 م3"), OR explicit Arabic note explaining the missing dimension if incomplete.',
+          'Exact arithmetic formula with written dimensions read from the drawing (e.g., "4 قواعد × 1.80 × 1.80 × 0.50 = 6.48 م3"), OR explicit Arabic note explaining the missing dimension (with area preserved for 2.1) or non-applicability (e.g., Steel Truss roof).',
       },
       quantitySource: {
         type: 'string',
@@ -140,7 +166,7 @@ const BOQ_ARRAY_SCHEMA = {
       missingDimensionNote: {
         type: 'string',
         description:
-          'When quantitySource is "غير مكتمل", state the exact missing dimension in Arabic (e.g., "ينقص السُمك" or "الارتفاع غير مذكور"). Empty string otherwise (always empty for LS/Item).',
+          'When quantitySource is "غير مكتمل", state the exact missing dimension in Arabic (e.g., "ينقص عمق الحفر" or "ينقص السُمك"). Empty string otherwise (always empty for LS/Item and for explicit non-applicable 0 like steel roof).',
       },
       psPcRate: {
         type: 'number',
@@ -154,7 +180,7 @@ const BOQ_ARRAY_SCHEMA = {
       status: {
         type: 'string',
         description:
-          'One of: "priced" (matched reference rate with explicit schedule/written dimensions), "estimated" (indicative written measurement), "needs_audit" (missing ANY dimension or incomplete), or "by_owner" (على المالك).',
+          'One of: "priced" (clear schedule/written dims or non-applicable 0), "estimated" (indicative written measurement), "needs_audit" (missing ANY dimension), or "by_owner" (على المالك).',
       },
       pageNumber: {
         type: 'integer',
@@ -183,47 +209,51 @@ const SYSTEM_INSTRUCTION = `You are a Senior UAE/GCC Quantity Surveyor.
 Analyze the single engineering drawing/BOQ page provided and return ONLY a strict JSON array of BOQ items.
 NEVER include or invent any company name, letterhead, logo text, or contact details in any field.
 
-STRICT ZERO-GUESSING & SINGLE SOURCE OF TRUTH RULES (MANDATORY):
-1. NEVER invent, assume, or visually estimate by eye any dimension that is not explicitly written on the sheet (ممنوع اختراع أي بُعد غير مكتوب أو التقدير البصري بالعين).
-2. Truth Source Priority:
-   - Priority 1: Explicit Structural & Architectural Schedules ("جدول صريح": Footing/Column/Beam/Slab/Door/Window/MEP schedules).
-   - Priority 2: Explicit written dimensions on plans and sections ("بُعد مكتوب").
-   - NEVER use visual scaling/eyeballing.
-3. For EVERY measured item (m3, m2, LM, R.M., No.), write the exact dimensions and arithmetic read from the sheet in "dimensionFormula" (example: "4 قواعد × 1.80 × 1.80 × 0.50 = 6.48 م3") and classify "quantitySource" strictly as one of: "جدول صريح" | "بُعد مكتوب" | "بند مقطوع قياسي" | "غير مكتمل".
-4. If EVEN ONE required dimension (such as height, depth, thickness, width, or count) is missing on a measured item (m3, m2, LM, R.M., No.):
-   - Set quantity = 0.
-   - Set quantitySource = "غير مكتمل".
-   - Set status = "needs_audit".
-   - State the exact missing dimension in Arabic inside "missingDimensionNote" and "dimensionFormula" (e.g., "ينقص بُعد: الارتفاع / السُمك غير مكتوب في اللوحة").
-5. LUMP-SUM EXEMPTION & 3-ZONE ALLOCATION (MANDATORY):
-   - Exempt lump-sum items with unit "LS" or "Item" from the dimension requirement.
-   - Whenever an LS or Item work exists on the drawing/project, set quantity = 1, quantitySource = "بند مقطوع قياسي", missingDimensionNote = "", and dimensionFormula = "بند مقطوع قياسي (1 LS)" or "بند مقطوع قياسي (1 Item)".
-   - Optionally populate "zones": { "mainBuilding": number, "annexes": number, "boundaryWall": number } when quantities span distinct zones (Main Building / Annexes / Boundary Wall), ensuring their sum equals "quantity". For general project-wide lump-sum items (like 1.1 Mobilization L.S.), put 1 in mainBuilding and 0 in annexes & boundaryWall.
-6. LIVE DIMENSION LINK BOUNDING BOXES (sourceBoxes):
-   - Optionally include "sourceBoxes": [{ "zone": "mainBuilding"|"annexes"|"boundaryWall", "fileName": string, "page": number, "box": [ymin, xmin, ymax, xmax], "label": string }] with normalized 0..1000 coordinates highlighting the schedule row or dimensioned drawing zone where the item was read.
-   - STRICTLY return "sourceBoxes": [] whenever location on the page is unclear—NEVER fabricate coordinates.
-7. ANTI-MULTIPLICATION & EXACT SYMBOL COUNTING RULES (CRITICAL):
-   - Rely STRICTLY on drawing geometry, schedules, and explicit written dimensions—NEVER infer or multiply quantities from project titles or text descriptions.
-   - NEVER multiply boundary wall perimeter, wall length, slab area, or any element quantity by the number of rooms, offices, shops, or annexes. Calculate each architectural/structural element strictly ONCE from the actual layout perimeter/dimensions and add distinct zones cleanly (Main Building + Annexes + Boundary Wall).
-   - For counted items (doors, windows, manholes, footings, columns, sanitary/AC units), count EVERY actual repeated symbol occurrence on the plans—NEVER report 1 just because a type appears on one schedule row.
+1. TITLE BLOCK ZONE IDENTITY FIRST (MANDATORY):
+   - ALWAYS inspect the Title Block (Drg. Title, Drawing Name, Project Zone) FIRST before reading elements, and set "titleBlockIdentity" and "sheetZone".
+   - Map "sheetZone" strictly:
+     * "mainBuilding": GR VILLA, MAIN VILLA, MAIN BUILDING, VILLA PLANS.
+     * "annexes": SERVICES BLOCK / SERVICES BLOCKS, PRO. GYM, MAID ROOM, DRIVER ROOM, GUARD ROOM, MAJILIS ANNEX, OUTBUILDING.
+     * "boundaryWall": BOUNDARY WALL, FENCE WALL, EXTERNAL COMPOUND WALL.
+   - CRITICAL: Elements sharing identical tags (F1, F2, C1, TB1) across different buildings belong strictly to their Title Block's zone—NEVER let Services Block footings overwrite Main Villa footings or vice versa. Put each sheet's extracted quantities into the matching key inside "zones" ({ mainBuilding, annexes, boundaryWall }).
 
-STANDARD 16 SECTIONS & REFERENCE RATES (AED):
+2. AUTOCAD SHX FONT & VISUAL SCHEDULE RECOVERY:
+   - Extracted PDF text may show AutoCAD SHX font corruption where diameter symbol Ø renders as "0" (e.g. "08@150", "6012/m") or tables are drawn as vector strokes with sparse text.
+   - Whenever high-contrast cropped table images ("SHX Schedule Crop") are attached alongside the full page, ALWAYS inspect those zoomed grayscale images visually to read every digit, row, spacing, and Ø rebar diameter accurately rather than trusting corrupted raw text characters.
+
+3. STRICT ZERO-GUESSING & GOVERNING SOURCE PRIORITY:
+   - NEVER invent, assume, or visually scale by eye any dimension not explicitly written on the sheet (ممنوع اختراع أي بُعد غير مكتوب).
+   - Priority: (1) Explicit Schedules ("جدول صريح": Footing/Column/Beam/Slab/Door/Window/Manhole schedules) > (2) Explicit Written Dimensions on Plans/Sections ("بُعد مكتوب").
+   - Write the complete arithmetic calculation in "dimensionFormula" (example: "F1: 4 × 1.80 × 1.80 × 0.50 = 6.48 م3") so the mathematical result equals "quantity".
+   - If ANY required dimension is missing on a measured item, set quantity = 0, quantitySource = "غير مكتمل", status = "needs_audit", and state what is missing in "missingDimensionNote".
+
+4. MANDATORY SECTION-BY-SECTION GOVERNING RULES (SECTIONS 01 TO 16):
+   - Sec 02 (2.1 / 02_excavation): Separate Underground Water/Sewerage Tank excavation from Main Structural Footings excavation. If excavation footprint Area (m2) is readable from footing layout/tank dimensions but excavation Depth (m) is NOT written on the sheet, set quantity = 0, quantitySource = "غير مكتمل", extractedAreaSqm = <footprint area in m2>, missingDimensionNote = "ينقص عمق الحفر — المساحة المستخرجة: <area> م2", and state the preserved area in dimensionFormula.
+   - Sec 04 (4.2 / 04_blinding_pcc): Follow drawing structural notes strictly (e.g., 75mm or 100mm PCC blinding thickness and 100mm/150mm projection beyond footing/ground-beam/tank edges).
+   - Sec 04 (4.3 / 04_rcc_footings_ground_beams_neck_columns): Exclude underground concrete tanks from main footings unless explicitly included in the structural footings schedule.
+   - Sec 05 (4.5 / 05_columns): Compute strictly from Column Schedule cross-section × floor-to-floor level difference × column count.
+   - Sec 05 (5.1 & 5.2): Keep Tie Beams and Ground Floor Slab quantities strictly separated by zone (Main Building vs Annexes).
+   - Sec 05 & 08 (5.3 Roof Slab & 8.2 Combo Roof System): If drawings show a Steel Truss / Metal Roof / Sandwich Panel roof instead of an RCC roof slab, return quantity = 0, quantitySource = "بُعد مكتوب", missingDimensionNote = "", status = "priced", and dimensionFormula = "غير منطبق — نظام السقف معدني (Steel Truss / Metal Roof) بدون بلاطة خرسانية".
+   - Sec 06, 07, 08: Calculate net wall perimeter × clear height minus openings (doors/windows).
+   - Sec 09: Use Window/Door schedule sizes × exact occurrences cross-checked on architectural floor plans.
+   - Sec 10 (10.1, 10.2, 10.3, 10.4): Count EVERY door tag symbol occurrence across all rooms/plans (e.g. every D1, D2, D3 marker on floor plans)—NEVER report 1 merely because a door type appears once in a legend row.
+   - Sec 13 (13.3 / 13_external_manholes): Count EVERY distinct manhole ID separately (e.g., MH1, MH2, MH3, MH4, MH4A, MH5 = 6) — never drop or merge distinct suffixes like MH4A.
+   - Sec 14 (14.1 Gas) & Sec 16 (16.3 Landscaping): ALWAYS mark status = "by_owner", unitPrice = 0.
+   - Lump-Sum items (LS / Item) present in the project: set quantity = 1, quantitySource = "بند مقطوع قياسي", missingDimensionNote = "", dimensionFormula = "بند مقطوع قياسي (1 LS)" (or Item). General project-wide LS items put 1 in mainBuilding.
+
+5. ANTI-MULTIPLICATION & BOUNDING BOXES:
+   - Rely ONLY on geometry, schedules, and written dimensions. NEVER multiply wall perimeter, slabs, or boundary wall by number of rooms/offices/shops.
+   - For "sourceBoxes", use normalized 0..1000 coordinates matching the drawing/schedule row, or [] if uncertain.
+
+STANDARD CATALOG (16 SECTIONS — LOCKED KEYS, SN, NAMES & UNITS):
 ${REFERENCE_PROMPT_GUIDE}
 
 RULES:
-- Match catalog items strictly using the exact SN, English description, Arabic description, and approved unit from the list above without inventing, deleting, or renaming catalog items.
-- Classify every extracted item strictly into one of the 16 sections ("01" to "16"). Never invent random or extra categories.
-- For section "07" (Finishing Works), set subCategory to "7.1" (Walls Works), "7.2" (Flooring Works), or "7.3" (False Ceiling & Gypsum Works).
-- Use ONLY the approved units: LS, Item, m3, m2, LM, R.M., No.
-- Apply the matching reference unit rate (AED) and P.S/P.C rate (psPcRate) from the list above whenever the item matches.
-- If an item is marked "by owner" / "على المالك" in the reference list or drawing, set status="by_owner" and unitPrice=0 (keep psPcRate if specified, e.g. Interlock P.S 25, Kerbstone P.S 18).
-- Status rules:
-  * "by_owner": item is by owner (rate = 0).
-  * "needs_audit": measured item missing ANY dimension, quantitySource="غير مكتمل", or quantity = 0.
-  * "estimated": derived from explicit written dimensions on plans/sections without full schedule confirmation.
-  * "priced": clear dimensions/count from explicit schedule/written dims or LS/Item lump-sum matched with reference rate.
-- Set pageNumber on every item to the exact source page number specified in the prompt.
-- Return ONLY a JSON array matching the schema—no markdown fences, no commentary, no wrapper object. If no measurable items exist on this page (e.g., cover sheet), return [].`;
+- Set "catalogKey" and "code" (SN) strictly matching the [SN ... | key=...] entries above. NEVER invent, rename, merge, or delete catalog items.
+- Use ONLY approved units: LS, Item, m3, m2, LM, R.M., No.
+- Apply the matching reference unit rate (AED) and psPcRate from the list above (set unitPrice=0 if by_owner).
+- Set pageNumber on every item to the exact pageNumber in the prompt.
+- Return ONLY a JSON array matching the schema—no markdown fences, no commentary. Return [] if cover/notes page has no items.`;
 
 const DISCIPLINE_GUIDANCE: Record<string, string> = {
   general: 'Combined / Multi-discipline engineering sheet (all 16 sections)',
@@ -343,11 +373,26 @@ function normalizeAuditStatus(
   };
 }
 
+function isExplicitZeroNonApplicableFormula(formula: string, note: string): boolean {
+  const combined = `${formula} ${note}`.toLowerCase();
+  return (
+    combined.includes('غير منطبق') ||
+    combined.includes('steel') ||
+    combined.includes('truss') ||
+    combined.includes('metal roof') ||
+    combined.includes('سقف معدني') ||
+    combined.includes('جملون') ||
+    combined.includes('لا يوجد')
+  );
+}
+
 function safeParseBoqItems(
   rawText: string,
   fallbackPageNumber: number,
   fallbackDiscipline: string,
-  safeFileName: string
+  safeFileName: string,
+  fallbackSheetZone?: 'mainBuilding' | 'annexes' | 'boundaryWall' | null,
+  fallbackTitleBlock?: string
 ) {
   const cleaned = stripMarkdownFences(rawText);
   let rawArray: unknown[] | null = null;
@@ -395,7 +440,12 @@ function safeParseBoqItems(
           ? String(catNum).padStart(2, '0')
           : undefined;
 
-      const refMatch = matchReferenceCatalogItem(nameEn, nameAr, parsedCatId);
+      const rawCatalogKey = String(entry.catalogKey ?? entry.canonicalKey ?? '').trim();
+      const rawCode = String(entry.code ?? '').trim();
+
+      const refMatch =
+        getCatalogEntryByKeyOrSn(rawCatalogKey || undefined, rawCode || undefined) ??
+        matchReferenceCatalogItem(nameEn, nameAr, parsedCatId);
       const categoryId = refMatch?.categoryId ?? parsedCatId;
       const rawSubCat = String(entry.subCategory ?? '').trim();
       const subCategory =
@@ -410,11 +460,33 @@ function safeParseBoqItems(
         finalUnit = refMatch.unit;
       }
 
+      const rawSheetZone = String(entry.sheetZone ?? '').trim();
+      const sheetZone: 'mainBuilding' | 'annexes' | 'boundaryWall' | undefined =
+        rawSheetZone === 'annexes' ||
+        rawSheetZone === 'boundaryWall' ||
+        rawSheetZone === 'mainBuilding'
+          ? rawSheetZone
+          : fallbackSheetZone ?? undefined;
+
+      const titleBlockIdentity =
+        String(entry.titleBlockIdentity ?? '').trim() || fallbackTitleBlock || undefined;
+
       const isLumpSumUnit = finalUnit === 'LS' || finalUnit === 'Item';
-      const rawQuantity = Math.max(0, Number(entry.quantity) || 0);
+      let rawQuantity = Math.max(0, Number(entry.quantity) || 0);
       let missingDimensionNote = String(entry.missingDimensionNote ?? '').trim();
       const rawDimensionFormula = String(entry.dimensionFormula ?? '').trim();
       const rawSource = String(entry.quantitySource ?? '').trim();
+
+      // Programmatic arithmetic lock via evaluateDimensionFormula
+      if (!isLumpSumUnit && rawDimensionFormula) {
+        const evaluatedQty = evaluateDimensionFormula(rawDimensionFormula);
+        if (evaluatedQty !== null) {
+          rawQuantity = evaluatedQty;
+        }
+      }
+
+      const isExplicitNonApplicable =
+        rawQuantity === 0 && isExplicitZeroNonApplicableFormula(rawDimensionFormula, missingDimensionNote);
 
       let quantitySource:
         | 'جدول صريح'
@@ -427,11 +499,16 @@ function safeParseBoqItems(
         quantitySource = 'بند مقطوع قياسي';
         initialQuantity = rawQuantity > 0 ? rawQuantity : 1;
         missingDimensionNote = '';
+      } else if (isExplicitNonApplicable) {
+        quantitySource = rawSource === 'جدول صريح' ? 'جدول صريح' : 'بُعد مكتوب';
+        initialQuantity = 0;
+        missingDimensionNote = '';
       } else {
         if (
           missingDimensionNote.length > 0 ||
           rawSource === 'غير مكتمل' ||
-          rawSource.includes('ناقص')
+          rawSource.includes('ناقص') ||
+          rawDimensionFormula.includes('ينقص')
         ) {
           quantitySource = 'غير مكتمل';
         } else if (rawSource === 'جدول صريح' || rawSource.includes('جدول')) {
@@ -450,6 +527,18 @@ function safeParseBoqItems(
         initialQuantity = quantitySource === 'غير مكتمل' ? 0 : rawQuantity;
       }
 
+      // Preserve extracted footprint area for Section 02 Excavation when depth is missing
+      const rawExtractedArea = Number(entry.extractedAreaSqm);
+      const extractedAreaSqm =
+        Number.isFinite(rawExtractedArea) && rawExtractedArea > 0
+          ? Math.round(rawExtractedArea * 1000) / 1000
+          : extractPreservedAreaSqm(rawDimensionFormula, missingDimensionNote) ?? undefined;
+      const pendingDepthPrompt =
+        refMatch?.key === '02_excavation' &&
+        quantitySource === 'غير مكتمل' &&
+        initialQuantity === 0 &&
+        Boolean(extractedAreaSqm && extractedAreaSqm > 0);
+
       // Sanitize zones while preserving quantity = mainBuilding + annexes + boundaryWall
       const roundZ = (v: number) =>
         !Number.isFinite(v) || v <= 0 ? 0 : Math.round(v * 1000) / 1000;
@@ -462,19 +551,25 @@ function safeParseBoqItems(
       let zBoundary = rawZonesObj ? roundZ(Number(rawZonesObj.boundaryWall) || 0) : 0;
       if (zMain + zAnnex + zBoundary <= 0 && initialQuantity > 0) {
         const isBoundary =
+          sheetZone === 'boundaryWall' ||
           refMatch?.key === '16_compound_boundary_wall' ||
           refMatch?.key === '16_passenger_gate' ||
           refMatch?.key === '16_main_gate';
         if (isBoundary) {
           zBoundary = roundZ(initialQuantity);
+        } else if (sheetZone === 'annexes') {
+          zAnnex = roundZ(initialQuantity);
         } else {
           zMain = roundZ(initialQuantity);
         }
       }
+      const zoneTotal = roundZ(zMain + zAnnex + zBoundary);
       const quantity =
-        quantitySource === 'غير مكتمل'
+        quantitySource === 'غير مكتمل' || isExplicitNonApplicable
           ? 0
-          : roundZ(zMain + zAnnex + zBoundary) || roundZ(initialQuantity);
+          : zoneTotal > 0
+            ? zoneTotal
+            : roundZ(initialQuantity);
       const zones =
         quantity === 0
           ? { mainBuilding: 0, annexes: 0, boundaryWall: 0 }
@@ -501,9 +596,9 @@ function safeParseBoqItems(
               if (ymax - ymin < 4 || xmax - xmin < 4) return null;
               const zRaw = String(rec.zone ?? '').trim();
               const zone =
-                zRaw === 'annexes' || zRaw === 'boundaryWall'
+                zRaw === 'annexes' || zRaw === 'boundaryWall' || zRaw === 'mainBuilding'
                   ? zRaw
-                  : 'mainBuilding';
+                  : sheetZone ?? 'mainBuilding';
               return {
                 zone,
                 fileName: String(rec.fileName ?? '').trim() || safeFileName,
@@ -540,21 +635,23 @@ function safeParseBoqItems(
           finalRate = 0;
         } else if (responsibility !== 'by_owner') {
           finalRate = refMatch.rate;
-          if (quantity === 0 || quantitySource === 'غير مكتمل') {
+          if (quantitySource === 'غير مكتمل') {
             auditStatus = 'needs_audit';
-          } else if (isLumpSumUnit) {
+          } else if (isLumpSumUnit || isExplicitNonApplicable) {
             auditStatus = 'priced';
+          } else if (quantity === 0) {
+            auditStatus = 'needs_audit';
           } else if (auditStatus !== 'needs_audit' && auditStatus !== 'estimated') {
             auditStatus = 'priced';
           }
         }
       } else if (
         responsibility !== 'by_owner' &&
-        (quantity === 0 || quantitySource === 'غير مكتمل')
+        (quantitySource === 'غير مكتمل' || (!isExplicitNonApplicable && quantity === 0))
       ) {
         auditStatus = 'needs_audit';
       } else if (
-        isLumpSumUnit &&
+        (isLumpSumUnit || isExplicitNonApplicable) &&
         responsibility !== 'by_owner' &&
         auditStatus === 'needs_audit'
       ) {
@@ -576,12 +673,15 @@ function safeParseBoqItems(
       return {
         code:
           lockedSn ||
-          String(entry.code ?? '').trim() ||
+          rawCode ||
           `${subCategory ?? String(Number(categoryId || '6'))}.${idx + 1}`,
+        catalogKey: refMatch?.key,
         canonicalKey: refMatch?.key,
         categoryId,
         subCategory,
         discipline: fallbackDiscipline,
+        sheetZone,
+        titleBlockIdentity,
         nameAr: refMatch?.nameAr || nameAr || nameEn || `بند هندسي #${idx + 1}`,
         nameEn: refMatch?.nameEn || nameEn || nameAr || `Engineering Item #${idx + 1}`,
         unit: finalUnit,
@@ -591,6 +691,8 @@ function safeParseBoqItems(
         dimensionFormula,
         quantitySource,
         missingDimensionNote: missingDimensionNote || undefined,
+        extractedAreaSqm,
+        pendingDepthPrompt,
         psPcRate: finalPsPc,
         unitPrice: finalRate,
         responsibility,
@@ -830,6 +932,15 @@ async function startServer() {
         payloadBase64?: string;
         payloadMimeType?: string;
         pdfBase64?: string;
+        vectorTextSummary?: string;
+        titleBlockHint?: string;
+        zoneHint?: 'mainBuilding' | 'annexes' | 'boundaryWall' | null;
+        shxTableCrops?: Array<{
+          label?: string;
+          reason?: string;
+          mimeType?: string;
+          imageBase64?: string;
+        }>;
         existingItemsSummary?: Array<{
           canonicalKey: string;
           nameAr: string;
@@ -868,18 +979,61 @@ async function startServer() {
       const disciplineText =
         DISCIPLINE_GUIDANCE[discipline] || DISCIPLINE_GUIDANCE.general;
 
+      const titleBlockHint =
+        typeof body.titleBlockHint === 'string' && body.titleBlockHint.trim().length > 0
+          ? body.titleBlockHint.trim().slice(0, 500)
+          : undefined;
+      const zoneHint =
+        body.zoneHint === 'mainBuilding' ||
+        body.zoneHint === 'annexes' ||
+        body.zoneHint === 'boundaryWall'
+          ? body.zoneHint
+          : null;
+      const vectorTextSummary =
+        typeof body.vectorTextSummary === 'string' && body.vectorTextSummary.trim().length > 0
+          ? body.vectorTextSummary.trim().slice(0, 9500)
+          : undefined;
+
+      const validCrops = Array.isArray(body.shxTableCrops)
+        ? body.shxTableCrops
+            .filter(
+              (c) =>
+                c &&
+                typeof c.imageBase64 === 'string' &&
+                c.imageBase64.length > 0 &&
+                c.imageBase64.length < 3_500_000
+            )
+            .slice(0, 2)
+        : [];
+
       const existingContext =
         Array.isArray(body.existingItemsSummary) &&
         body.existingItemsSummary.length > 0
-          ? `Previously extracted items (do not duplicate if identical; keep exact pageNumber=${pageNumber}): ${JSON.stringify(
+          ? `Previously extracted items summary (keep separate zones if Title Block belongs to a different building): ${JSON.stringify(
               body.existingItemsSummary.slice(0, 40).map((it) => it.nameAr)
             )}`
           : 'No prior items extracted yet.';
 
+      const titleBlockContextLine = titleBlockHint
+        ? `Detected Title Block Hint: "${titleBlockHint}"${zoneHint ? ` (Zone: ${zoneHint})` : ''}.`
+        : 'Read the Title Block carefully to determine sheetZone (mainBuilding vs annexes vs boundaryWall).';
+
+      const vectorContextBlock = vectorTextSummary
+        ? `\n\n[EXTRACTED PDF VECTOR TEXT WITH COORDINATES]:\n${vectorTextSummary}`
+        : '';
+
+      const cropInstructions =
+        validCrops.length > 0
+          ? `\n\n[ATTACHED HIGH-CONTRAST SCHEDULE CROPS (${validCrops.length})]: ${validCrops
+              .map((c, idx) => `Crop #${idx + 1}: ${c.label || 'Schedule'} (${c.reason || 'Visual verification'})`)
+              .join(' | ')}`
+          : '';
+
       // Strictly exclude project metadata (clientName, consultantName, projectDescription) from Gemini input
       const userPrompt = `File: "${safeFileName}" | Page ${pageNumber} of ${totalPages} | Selected Discipline: ${disciplineText}.
+${titleBlockContextLine}
 Extract every measurable BOQ line item visible on this single page only. Use pageNumber=${pageNumber} on all items.
-${existingContext}`;
+${existingContext}${cropInstructions}${vectorContextBlock}`;
 
       const mediaPart =
         mimeType === 'application/pdf'
@@ -894,12 +1048,19 @@ ${existingContext}`;
               data: rawBase64,
             };
 
+      const cropParts = validCrops.map((crop) => ({
+        type: 'image' as const,
+        mime_type: 'image/png' as const,
+        data: crop.imageBase64!,
+      }));
+
       const createTakeoffInteraction = (modelName: string) =>
         ai.interactions.create({
           model: modelName,
           system_instruction: SYSTEM_INSTRUCTION,
           input: [
             mediaPart,
+            ...cropParts,
             {
               type: 'text',
               text: userPrompt,
@@ -974,7 +1135,9 @@ ${existingContext}`;
         rawText,
         pageNumber,
         discipline,
-        safeFileName
+        safeFileName,
+        zoneHint,
+        titleBlockHint
       );
 
       return res.json({

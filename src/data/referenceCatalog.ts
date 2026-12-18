@@ -1336,6 +1336,26 @@ export function getCatalogOrderForKey(key: string | undefined): number {
   return CATALOG_ORDER_MAP.get(key) ?? Number.MAX_SAFE_INTEGER;
 }
 
+export function getCatalogEntryByKeyOrSn(
+  catalogKey?: string,
+  snCode?: string
+): ReferenceCatalogEntry | null {
+  if (catalogKey) {
+    const cleanKey = catalogKey.trim();
+    const byKey = REFERENCE_BOQ_CATALOG.find((e) => e.key === cleanKey);
+    if (byKey) return byKey;
+  }
+  if (snCode) {
+    const cleanSn = normalizeSnCode(snCode);
+    for (const entry of REFERENCE_BOQ_CATALOG) {
+      if (CATALOG_SN_MAP.get(entry.key) === cleanSn) {
+        return entry;
+      }
+    }
+  }
+  return null;
+}
+
 export function buildServerReferencePromptGuide(): string {
   const grouped = new Map<string, string[]>();
   for (const entry of REFERENCE_BOQ_CATALOG) {
@@ -1344,7 +1364,9 @@ export function buildServerReferencePromptGuide(): string {
     const subTag = entry.subCategory ? `[${entry.subCategory}] ` : '';
     const rateTag = entry.byOwner ? 'by_owner' : `${entry.rate} AED/${entry.unit}`;
     const psTag = entry.psRate !== null ? ` (P.S ${entry.psRate})` : '';
-    list.push(`${sn ? `[SN ${sn}] ` : ''}${subTag}${entry.nameEn} = ${rateTag}${psTag}`);
+    list.push(
+      `${sn ? `[SN ${sn} | key=${entry.key}] ` : ''}${subTag}${entry.nameEn} | ${entry.nameAr} = ${rateTag}${psTag}`
+    );
     grouped.set(entry.categoryId, list);
   }
 

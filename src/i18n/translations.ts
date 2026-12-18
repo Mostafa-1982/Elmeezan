@@ -57,10 +57,9 @@ export interface TranslationBundle {
     kpiGrandTotal: string;
     filters: {
       all: string;
-      needs_audit: string;
-      estimated: string;
+      active: string;
+      needs_review: string;
       by_owner: string;
-      priced: string;
     };
     searchPlaceholder: string;
     expandAll: string;
@@ -327,10 +326,9 @@ export const TRANSLATIONS: Record<Language, TranslationBundle> = {
       kpiGrandTotal: 'الإجمالي الشامل AED',
       filters: {
         all: 'الكل',
-        needs_audit: 'يحتاج تدقيق',
-        estimated: 'تقديري',
+        active: 'بنود بكميات (> 0)',
+        needs_review: 'تنبيهات ونقص أبعاد',
         by_owner: 'على المالك',
-        priced: 'مسعّر',
       },
       searchPlaceholder: 'بحث بالكود أو اسم البند...',
       expandAll: 'توسيع الكل',
@@ -357,13 +355,13 @@ export const TRANSLATIONS: Record<Language, TranslationBundle> = {
       subTotalExclVatLabel: 'SUB TOTAL EXCLUDING VAT · المجموع الفرعي قبل الضريبة',
       vat5Label: 'VAT 5% · ضريبة القيمة المضافة',
       grandTotalInclVatLabel: 'GRAND TOTAL INCLUDING 5% VAT · الإجمالي النهائي',
-      statusPricedBtn: 'مسعّر',
+      statusPricedBtn: 'تحويل للمالك',
       statusByOwnerBtn: 'على المالك',
       auditLabels: {
-        needs_audit: 'يحتاج تدقيق',
-        estimated: 'تقديري',
+        needs_audit: 'ينقص بُعد / تعارض',
+        estimated: '',
         by_owner: 'على المالك',
-        priced: 'مسعّر',
+        priced: '',
       },
       sourceLabel: 'المصدر:',
       pageLabel: 'ص',
@@ -608,10 +606,9 @@ export const TRANSLATIONS: Record<Language, TranslationBundle> = {
       kpiGrandTotal: 'Grand Total (AED)',
       filters: {
         all: 'All',
-        needs_audit: 'Needs Audit',
-        estimated: 'Estimated',
+        active: 'Active (> 0)',
+        needs_review: 'Alerts & Missing Dims',
         by_owner: 'By Owner',
-        priced: 'Priced',
       },
       searchPlaceholder: 'Search by item code or name...',
       expandAll: 'Expand All',
@@ -638,13 +635,13 @@ export const TRANSLATIONS: Record<Language, TranslationBundle> = {
       subTotalExclVatLabel: 'SUB TOTAL EXCLUDING VAT',
       vat5Label: 'VAT 5%',
       grandTotalInclVatLabel: 'GRAND TOTAL INCLUDING 5% VAT',
-      statusPricedBtn: 'Priced',
+      statusPricedBtn: 'Mark By Owner',
       statusByOwnerBtn: 'By Owner',
       auditLabels: {
-        needs_audit: 'Needs Audit',
-        estimated: 'Estimated',
+        needs_audit: 'Missing Dim / Conflict',
+        estimated: '',
         by_owner: 'By Owner',
-        priced: 'Priced',
+        priced: '',
       },
       sourceLabel: 'Source:',
       pageLabel: 'p.',

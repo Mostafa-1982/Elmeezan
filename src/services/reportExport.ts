@@ -6,7 +6,7 @@ import {
   BOQ_CATEGORIES,
   FINISHING_SUBSECTIONS,
   ensureAll16SectionsPopulated,
-  isLumpSumDuplicateExempt,
+  getCleanBoqStatusDisplay,
   type BoqItem,
   type ProjectMetadata,
   type QueuedPdfFile,
@@ -43,26 +43,8 @@ function computeSummary(items: BoqItem[]) {
   return { subtotal, vat, grandTotal };
 }
 
-function statusArabicLabel(item: BoqItem): string {
-  if (item.responsibility === 'by_owner' || item.auditStatus === 'by_owner') {
-    return 'على المالك';
-  }
-  const isDup =
-    !isLumpSumDuplicateExempt(item.unit, item.quantity) &&
-    Boolean(
-      item.possibleDuplicate ||
-        (item.conflicts.length > 0 && item.auditStatus === 'needs_audit')
-    );
-  const dupSuffix = isDup ? ' (احتمال تكرار)' : '';
-  switch (item.auditStatus) {
-    case 'needs_audit':
-      return `يحتاج تدقيق${dupSuffix}`;
-    case 'estimated':
-      return `تقديري${dupSuffix}`;
-    case 'priced':
-    default:
-      return `مسعّر${dupSuffix}`;
-  }
+function getCleanExportStatus(item: BoqItem, lang: Language) {
+  return getCleanBoqStatusDisplay(item, lang);
 }
 
 export function sanitizeFileSegment(raw: string): string {
@@ -352,21 +334,27 @@ export async function buildBoqExcelWorkbook(
     const pushItemRow = (item: BoqItem, idx: number) => {
       const isByOwner = item.responsibility === 'by_owner';
       const lineTotal = isByOwner ? 0 : item.quantity * item.unitPrice;
-      const isDup =
-        !isLumpSumDuplicateExempt(item.unit, item.quantity) &&
-        Boolean(
-          item.possibleDuplicate ||
-            (item.conflicts.length > 0 && item.auditStatus === 'needs_audit')
-        );
+      const cleanStatus = getCleanExportStatus(item, lang);
+      const isConflict = cleanStatus.tone === 'conflict';
+      const isMissingDim = cleanStatus.tone === 'missing_dim';
       const baseFormula =
         item.dimensionFormula?.trim() ||
         item.missingDimensionNote?.trim() ||
         '—';
-      const formulaOut = isDup
-        ? `${baseFormula} [احتمال تكرار - راجع المرجع]`
+      const formulaOut = isConflict
+        ? `${baseFormula} [تعارض - راجع اللوحة]`
         : baseFormula;
-      const sourceOut = item.quantitySource || 'بُعد مكتوب';
-      const sourcePageOut = `${item.sourceFile.fileName} - ص ${item.sourceFile.pageNumber}`;
+      const sourceOut =
+        item.quantitySource ||
+        (item.quantity === 0 &&
+        !item.dimensionFormula &&
+        !item.missingDimensionNote
+          ? '—'
+          : 'بُعد مكتوب');
+      const sourcePageOut =
+        item.sourceFile.fileName && item.sourceFile.pageNumber > 0
+          ? `${item.sourceFile.fileName} - ص ${item.sourceFile.pageNumber}`
+          : '—';
       const sn = item.code || `${cat.code}.${String(idx + 1).padStart(2, '0')}`;
       const unitRate = isByOwner ? 0 : Number(item.unitPrice.toFixed(2));
       const mainQty = Number(
@@ -389,7 +377,7 @@ export async function buildBoqExcelWorkbook(
         sourceOut,
         unitRate,
         null, // M: =I*L
-        statusArabicLabel(item),
+        cleanStatus.text,
         sourcePageOut,
       ]);
 
@@ -424,17 +412,23 @@ export async function buildBoqExcelWorkbook(
       );
       row.height = Math.max(24, maxLines * 15 + 8);
 
-      const isNeedsAuditRow = item.auditStatus === 'needs_audit' || isDup;
+      const isNeedsAuditRow = isConflict || isMissingDim;
       for (let c = 1; c <= 15; c++) {
         const cell = row.getCell(c);
         cell.font = {
           size: 10,
-          bold: c === 9 || c === 13,
+          bold: c === 9 || c === 13 || (c === 14 && cleanStatus.tone !== 'empty'),
           color: {
             argb:
               c === 11 && sourceOut === 'غير مكتمل'
                 ? 'FFDC2626'
-                : 'FF0F172A',
+                : c === 14 && isMissingDim
+                  ? 'FFDC2626'
+                  : c === 14 && isConflict
+                    ? 'FFB45309'
+                    : c === 14 && isByOwner
+                      ? 'FF64748B'
+                      : 'FF0F172A',
           },
         };
         if (isNeedsAuditRow) {
@@ -530,8 +524,9 @@ export async function buildBoqExcelWorkbook(
     ]);
     secSubRow.height = 24;
     const secSubTotalCell = secSubRow.getCell(13);
+    const ownerFilterLabel = lang === 'en' ? 'By Owner' : 'على المالك';
     secSubTotalCell.value = {
-      formula: `SUMIF(N${firstItemRowOneBased}:N${lastItemRowOneBased},"<>على المالك",M${firstItemRowOneBased}:M${lastItemRowOneBased})`,
+      formula: `SUMIF(N${firstItemRowOneBased}:N${lastItemRowOneBased},"<>${ownerFilterLabel}",M${firstItemRowOneBased}:M${lastItemRowOneBased})`,
       result: Number(catSubtotal.toFixed(2)),
     };
     secSubTotalCell.numFmt = '#,##0.00';
@@ -1227,21 +1222,27 @@ export async function exportBoqToPdf(
     const isByOwner = item.responsibility === 'by_owner';
     const lineTotal = isByOwner ? 0 : item.quantity * item.unitPrice;
     const sn = item.code || `${catCode}.${String(idx + 1).padStart(2, '0')}`;
-    const isDup =
-      !isLumpSumDuplicateExempt(item.unit, item.quantity) &&
-      Boolean(
-        item.possibleDuplicate ||
-          (item.conflicts.length > 0 && item.auditStatus === 'needs_audit')
-      );
+    const cleanStatus = getCleanExportStatus(item, lang);
+    const isConflict = cleanStatus.tone === 'conflict';
+    const isMissingDim = cleanStatus.tone === 'missing_dim';
     const baseFormula =
       item.dimensionFormula?.trim() ||
       item.missingDimensionNote?.trim() ||
       '—';
-    const formulaText = isDup
-      ? `${baseFormula} [احتمال تكرار - راجع المرجع]`
+    const formulaText = isConflict
+      ? `${baseFormula} [تعارض - راجع اللوحة]`
       : baseFormula;
-    const sourceText = item.quantitySource || 'بُعد مكتوب';
-    const sourcePageText = `${item.sourceFile.fileName} - ص ${item.sourceFile.pageNumber}`;
+    const sourceText =
+      item.quantitySource ||
+      (item.quantity === 0 &&
+      !item.dimensionFormula &&
+      !item.missingDimensionNote
+        ? '—'
+        : 'بُعد مكتوب');
+    const sourcePageText =
+      item.sourceFile.fileName && item.sourceFile.pageNumber > 0
+        ? `${item.sourceFile.fileName} - ص ${item.sourceFile.pageNumber}`
+        : '—';
 
     ctx.font = '500 10.5px "Plus Jakarta Sans", sans-serif';
     const enLines = wrapCanvasText(ctx, item.nameEn, 246);
@@ -1254,7 +1255,9 @@ export async function exportBoqToPdf(
     const sourceLines = wrapCanvasText(ctx, sourcePageText, 165);
 
     ctx.font = '600 10px "IBM Plex Sans Arabic", sans-serif';
-    const statusLines = wrapCanvasText(ctx, statusArabicLabel(item), 112);
+    const statusLines = cleanStatus.text
+      ? wrapCanvasText(ctx, cleanStatus.text, 112)
+      : [];
 
     const maxLines = Math.max(
       enLines.length,
@@ -1271,8 +1274,7 @@ export async function exportBoqToPdf(
       pushAndStartNewPage();
     }
 
-    ctx.fillStyle =
-      item.auditStatus === 'needs_audit' || isDup ? '#FFFBEB' : '#FFFFFF';
+    ctx.fillStyle = isConflict || isMissingDim ? '#FFFBEB' : '#FFFFFF';
     ctx.fillRect(margin, y, contentW, rowH);
     ctx.strokeStyle = '#E2E8F0';
     ctx.beginPath();
@@ -1356,18 +1358,20 @@ export async function exportBoqToPdf(
     ctx.fillStyle = isByOwner ? '#64748B' : '#0F172A';
     ctx.fillText(fmt(lineTotal), col.total, y + 19);
 
-    // 11. الحالة (wrapped)
-    ctx.direction = 'rtl';
-    ctx.textAlign = 'center';
-    ctx.font = '600 10px "IBM Plex Sans Arabic", sans-serif';
-    ctx.fillStyle = isByOwner
-      ? '#64748B'
-      : item.auditStatus === 'needs_audit'
-        ? '#B45309'
-        : '#047857';
-    statusLines.forEach((ln, lIdx) => {
-      ctx.fillText(ln, col.status, y + 18 + lIdx * lineH);
-    });
+    // 11. الحالة (empty for normal/zero rows; wrapped for alerts/by_owner)
+    if (statusLines.length > 0) {
+      ctx.direction = 'rtl';
+      ctx.textAlign = 'center';
+      ctx.font = '600 10px "IBM Plex Sans Arabic", sans-serif';
+      ctx.fillStyle = isByOwner
+        ? '#64748B'
+        : isMissingDim
+          ? '#DC2626'
+          : '#B45309';
+      statusLines.forEach((ln, lIdx) => {
+        ctx.fillText(ln, col.status, y + 18 + lIdx * lineH);
+      });
+    }
 
     // 12. رقم الصفحة المصدر (كامل مع التفاف النص بدون قص)
     ctx.direction = 'ltr';

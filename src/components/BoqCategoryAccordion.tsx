@@ -12,8 +12,7 @@ import type { Language, TranslationBundle } from '../i18n/translations';
 import {
   BOQ_CATEGORIES,
   FINISHING_SUBSECTIONS,
-  isLumpSumDuplicateExempt,
-  type BoqAuditStatus,
+  getCleanBoqStatusDisplay,
   type BoqItem,
   type BoqZoneKey,
 } from '../types/boq';
@@ -47,6 +46,11 @@ interface BoqCategoryAccordionProps {
   onUpdateUnitPrice: (itemId: string, unitPrice: number) => void;
   onToggleResponsibility: (itemId: string) => void;
   onResolveAudit: (itemId: string) => void;
+  onApplyExcavationDepth?: (
+    itemId: string,
+    depthMeters: number,
+    targetZone?: BoqZoneKey
+  ) => void;
 }
 
 export function formatAed(value: number): string {
@@ -54,20 +58,6 @@ export function formatAed(value: number): string {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
-}
-
-function auditTextClass(status: BoqAuditStatus): string {
-  switch (status) {
-    case 'needs_audit':
-      return 'text-amber-600 dark:text-amber-400';
-    case 'estimated':
-      return 'text-[#38BDF8]';
-    case 'by_owner':
-      return 'text-slate-500 dark:text-slate-400';
-    case 'priced':
-    default:
-      return 'text-emerald-600 dark:text-emerald-400';
-  }
 }
 
 function sourceBadgeClass(source?: BoqItem['quantitySource']): string {
@@ -134,10 +124,12 @@ export function BoqCategoryAccordion({
   onUpdateUnitPrice,
   onToggleResponsibility,
   onResolveAudit,
+  onApplyExcavationDepth,
 }: BoqCategoryAccordionProps) {
   const [expandedZones, setExpandedZones] = useState<Record<string, boolean>>(
     {}
   );
+  const [depthInputs, setDepthInputs] = useState<Record<string, string>>({});
 
   useEffect(() => {
     if (!selectedItemId || focusRequestKey === 0) return;
@@ -185,14 +177,10 @@ export function BoqCategoryAccordion({
   const renderItemRow = (item: BoqItem, serialIndex: number) => {
     const isByOwner = item.responsibility === 'by_owner';
     const isSelected = selectedItemId === item.id;
-    const lsExempt = isLumpSumDuplicateExempt(item.unit, item.quantity);
-    const isDuplicateAlert =
-      !lsExempt &&
-      Boolean(
-        item.possibleDuplicate ||
-          (item.conflicts.length > 0 && item.auditStatus === 'needs_audit')
-      );
-    const needsReview = item.auditStatus === 'needs_audit' || isDuplicateAlert;
+    const cleanStatus = getCleanBoqStatusDisplay(item, lang);
+    const isDuplicateAlert = cleanStatus.tone === 'conflict';
+    const needsReview =
+      cleanStatus.tone === 'missing_dim' || cleanStatus.tone === 'conflict';
     const lineTotal = isByOwner ? 0 : item.quantity * item.unitPrice;
     const displaySn = item.code || String(serialIndex + 1);
     const resolvedSource = item.quantitySource || 'بُعد مكتوب';
@@ -211,7 +199,7 @@ export function BoqCategoryAccordion({
         <tr
           id={`boq-row-${item.id}`}
           onClick={() => onSelectItem?.(item.id)}
-          className={`align-top transition-colors ${
+          className={`group align-top transition-colors ${
             isSelected
               ? 'bg-[#C59B4E]/15 dark:bg-[#C59B4E]/15 ring-1 ring-inset ring-[#C59B4E]'
               : needsReview
@@ -393,7 +381,7 @@ export function BoqCategoryAccordion({
           </td>
 
           {/* 7. معادلة القياس والأبعاد */}
-          <td className="py-2.5 px-3 min-w-[210px] max-w-[280px]">
+          <td className="py-2.5 px-3 min-w-[210px] max-w-[280px] space-y-1.5">
             <p
               dir="auto"
               className={`text-[11px] leading-snug font-mono ${
@@ -404,6 +392,49 @@ export function BoqCategoryAccordion({
             >
               {formulaText}
             </p>
+            {item.pendingDepthPrompt &&
+              item.extractedAreaSqm &&
+              item.extractedAreaSqm > 0 &&
+              onApplyExcavationDepth && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="flex flex-wrap items-center gap-1 pt-0.5"
+                >
+                  <input
+                    type="number"
+                    step="0.05"
+                    min="0.05"
+                    dir="ltr"
+                    value={depthInputs[item.id] ?? ''}
+                    onChange={(e) =>
+                      setDepthInputs((prev) => ({
+                        ...prev,
+                        [item.id]: e.target.value,
+                      }))
+                    }
+                    placeholder={lang === 'ar' ? 'العمق (م)' : 'Depth (m)'}
+                    className="w-20 px-1.5 py-0.5 rounded border border-amber-500/60 bg-white dark:bg-[#090D16] font-mono tabular-nums text-[11px] text-slate-900 dark:text-white focus:outline-none focus:border-[#C59B4E]"
+                  />
+                  <button
+                    type="button"
+                    disabled={!(parseFloat(depthInputs[item.id] ?? '') > 0)}
+                    onClick={() => {
+                      const d = parseFloat(depthInputs[item.id] ?? '');
+                      if (d > 0) {
+                        onApplyExcavationDepth(item.id, d, 'mainBuilding');
+                        setDepthInputs((prev) => {
+                          const next = { ...prev };
+                          delete next[item.id];
+                          return next;
+                        });
+                      }
+                    }}
+                    className="px-2 py-0.5 rounded bg-[#C59B4E] text-[#090D16] hover:bg-[#b58c41] disabled:opacity-40 text-[10px] font-bold whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    {lang === 'ar' ? 'احتساب م³' : 'Apply m³'}
+                  </button>
+                </div>
+              )}
           </td>
 
           {/* 8. مصدر الرقم */}
@@ -452,40 +483,60 @@ export function BoqCategoryAccordion({
             </span>
           </td>
 
-          {/* 11. الحالة */}
+          {/* 11. الحالة — Clean: empty for normal/zero items, على المالك for by_owner, alert only on missing_dim/conflict */}
           <td className="py-2.5 px-3 whitespace-nowrap space-y-1">
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onToggleResponsibility(item.id);
-              }}
-              className={`px-2.5 py-1 rounded-md border text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                isByOwner
-                  ? 'border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-[#090D16] text-slate-700 dark:text-slate-300'
-                  : 'border-[#C59B4E]/60 bg-[#C59B4E]/15 text-[#9a732b] dark:text-[#C59B4E]'
-              }`}
-            >
-              {isByOwner ? t.boq.statusByOwnerBtn : t.boq.statusPricedBtn}
-            </button>
-            <div
-              className={`text-[11px] font-medium ${auditTextClass(
-                item.auditStatus
-              )}`}
-            >
-              {t.boq.auditLabels[item.auditStatus]}
-            </div>
-            {needsReview && (
+            {cleanStatus.tone === 'by_owner' && (
               <button
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  onResolveAudit(item.id);
+                  onToggleResponsibility(item.id);
                 }}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 text-[10px] font-semibold cursor-pointer"
+                className="px-2.5 py-0.5 rounded-md border border-slate-300 dark:border-slate-700 bg-slate-100 dark:bg-[#090D16] text-slate-700 dark:text-slate-300 text-[11px] font-semibold cursor-pointer whitespace-nowrap"
               >
-                <Check className="w-3 h-3" />
-                <span>{t.boq.confirmAuditBtn}</span>
+                {cleanStatus.text}
+              </button>
+            )}
+
+            {(cleanStatus.tone === 'missing_dim' ||
+              cleanStatus.tone === 'conflict') && (
+              <div className="space-y-1">
+                <div
+                  className={`text-[11px] font-semibold ${
+                    cleanStatus.tone === 'conflict'
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-red-600 dark:text-red-400'
+                  }`}
+                >
+                  {cleanStatus.text}
+                </div>
+                {!item.pendingDepthPrompt && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onResolveAudit(item.id);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-emerald-500/50 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 text-[10px] font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    <Check className="w-3 h-3" />
+                    <span>{t.boq.confirmAuditBtn}</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {cleanStatus.tone === 'empty' && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleResponsibility(item.id);
+                }}
+                title={t.boq.statusPricedBtn}
+                className="opacity-0 group-hover:opacity-100 focus:opacity-100 px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-[10px] font-medium text-slate-500 dark:text-slate-400 hover:border-[#C59B4E] hover:text-[#C59B4E] transition-opacity cursor-pointer whitespace-nowrap"
+              >
+                {t.boq.statusByOwnerBtn}
               </button>
             )}
           </td>
@@ -629,9 +680,7 @@ export function BoqCategoryAccordion({
         const catConflicts = catItems.reduce(
           (sum, it) =>
             sum +
-            (isLumpSumDuplicateExempt(it.unit, it.quantity)
-              ? 0
-              : it.conflicts.length),
+            (getCleanBoqStatusDisplay(it, lang).tone === 'conflict' ? 1 : 0),
           0
         );
 

@@ -29,12 +29,7 @@ import type {
   ThemeMode,
   TranslationBundle,
 } from '../i18n/translations';
-import {
-  BOQ_CATEGORIES,
-  type BoqItem,
-  type ProjectTypology,
-  type TypologySelection,
-} from '../types/boq';
+import { BOQ_CATEGORIES, type BoqItem } from '../types/boq';
 import { formatAed } from './BoqCategoryAccordion';
 
 interface BimViewportProps {
@@ -42,42 +37,66 @@ interface BimViewportProps {
   lang: Language;
   theme: ThemeMode;
   items: BoqItem[];
-  typologySelection: TypologySelection;
-  resolvedTypology: ProjectTypology;
   selectedItemId: string | null;
   compact?: boolean;
   isolatedMode?: boolean;
   onClearIsolation?: () => void;
-  onChangeTypology: (selection: TypologySelection) => void;
   onSelectBoqItem: (itemId: string | null, categoryId?: string) => void;
   onOpenBoqItem: (itemId: string, categoryId: string) => void;
 }
 
 type CameraPreset = 'iso' | 'top' | 'front';
 
-const TYPOLOGY_CAMERA_FRAMING: Record<
-  ProjectTypology,
-  Record<
-    CameraPreset,
-    { pos: [number, number, number]; look: [number, number, number] }
-  >
+const DEFAULT_EMPTY_FRAMING: Record<
+  CameraPreset,
+  { pos: [number, number, number]; look: [number, number, number] }
 > = {
-  villa: {
-    iso: { pos: [15.5, 11.2, 16.5], look: [0, 2.2, 0] },
-    top: { pos: [0.01, 24.5, 0.01], look: [0, 0.4, 0] },
-    front: { pos: [0, 4.2, 20.5], look: [0, 2.2, 0] },
-  },
-  warehouse: {
-    iso: { pos: [24.5, 14.2, 19.5], look: [0, 3.4, 0] },
-    top: { pos: [0.01, 34.0, 0.01], look: [0, 0.5, 0] },
-    front: { pos: [0, 5.2, 27.5], look: [0, 3.4, 0] },
-  },
-  boundary_only: {
-    iso: { pos: [-18.5, 17.2, 23.5], look: [0, 1.1, 0] },
-    top: { pos: [0.01, 32.5, 0.01], look: [0, 0.4, 0] },
-    front: { pos: [0, 4.8, 27.5], look: [0, 1.1, 0] },
-  },
+  iso: { pos: [17, 12.2, 18], look: [0, 1.4, 0] },
+  top: { pos: [0.01, 26, 0.01], look: [0, 0.4, 0] },
+  front: { pos: [0, 4.5, 22], look: [0, 1.6, 0] },
 };
+
+const _boundsBox = new THREE.Box3();
+const _boundsCenter = new THREE.Vector3();
+const _boundsSize = new THREE.Vector3();
+
+function computeDynamicFraming(
+  group: THREE.Group | null,
+  preset: CameraPreset
+): { pos: [number, number, number]; look: [number, number, number] } {
+  if (!group || group.children.length === 0) {
+    return DEFAULT_EMPTY_FRAMING[preset];
+  }
+  _boundsBox.setFromObject(group);
+  if (_boundsBox.isEmpty()) {
+    return DEFAULT_EMPTY_FRAMING[preset];
+  }
+  _boundsBox.getCenter(_boundsCenter);
+  _boundsBox.getSize(_boundsSize);
+  const maxSpan = Math.max(_boundsSize.x, _boundsSize.y * 1.4, _boundsSize.z, 8);
+  const dist = THREE.MathUtils.clamp(maxSpan * 1.55, 13, 52);
+
+  if (preset === 'top') {
+    return {
+      pos: [_boundsCenter.x + 0.01, _boundsCenter.y + dist * 1.15, _boundsCenter.z + 0.01],
+      look: [_boundsCenter.x, _boundsCenter.y, _boundsCenter.z],
+    };
+  }
+  if (preset === 'front') {
+    return {
+      pos: [_boundsCenter.x, _boundsCenter.y + Math.max(3.2, _boundsSize.y * 0.45), _boundsCenter.z + dist],
+      look: [_boundsCenter.x, _boundsCenter.y * 0.75, _boundsCenter.z],
+    };
+  }
+  return {
+    pos: [
+      _boundsCenter.x + dist * 0.78,
+      _boundsCenter.y + dist * 0.56,
+      _boundsCenter.z + dist * 0.82,
+    ],
+    look: [_boundsCenter.x, _boundsCenter.y * 0.65, _boundsCenter.z],
+  };
+}
 
 function easeInOutCubic(t: number): number {
   return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
@@ -183,13 +202,10 @@ export function BimViewport({
   lang,
   theme,
   items,
-  typologySelection,
-  resolvedTypology,
   selectedItemId,
   compact = false,
   isolatedMode = false,
   onClearIsolation,
-  onChangeTypology,
   onSelectBoqItem,
   onOpenBoqItem,
 }: BimViewportProps) {
@@ -202,7 +218,7 @@ export function BimViewport({
 
   const activePresetRef = useRef<CameraPreset | null>('iso');
   activePresetRef.current = activePreset;
-  const prevTypologyRef = useRef<ProjectTypology>(resolvedTypology);
+  const prevActiveCountRef = useRef<number>(0);
 
   const activeItems = useMemo(
     () => items.filter((item) => item.quantity > 0),
@@ -231,16 +247,11 @@ export function BimViewport({
   onSelectBoqItemRef.current = onSelectBoqItem;
 
   const sceneApiRef = useRef<{
-    setCameraPreset: (
-      preset: CameraPreset,
-      typology?: ProjectTypology,
-      durationMs?: number
-    ) => void;
+    setCameraPreset: (preset: CameraPreset, durationMs?: number) => void;
     zoomBy: (factor: number) => void;
     applyTheme: (mode: ThemeMode) => void;
     rebuildModel: (
       nextItems: BoqItem[],
-      typology: ProjectTypology,
       mode: BimDimensionMode,
       phase: number,
       selectedId: string | null,
@@ -320,7 +331,7 @@ export function BimViewport({
     scene.environment = envRT.texture;
     pmremGenerator.dispose();
 
-    const initialFraming = TYPOLOGY_CAMERA_FRAMING[resolvedTypology].iso;
+    const initialFraming = DEFAULT_EMPTY_FRAMING.iso;
     const camera = new THREE.PerspectiveCamera(
       45,
       initWidth / initHeight,
@@ -696,12 +707,11 @@ export function BimViewport({
     resizeObserver.observe(container);
 
     sceneApiRef.current = {
-      setCameraPreset: (
-        preset: CameraPreset,
-        typology = 'villa',
-        durationMs = 700
-      ) => {
-        const framing = TYPOLOGY_CAMERA_FRAMING[typology][preset];
+      setCameraPreset: (preset: CameraPreset, durationMs = 700) => {
+        const framing = computeDynamicFraming(
+          currentGenerated?.group ?? null,
+          preset
+        );
         _camLookStart.copy(controls.target);
         _camLookEnd.set(...framing.look);
         _camPosEnd.set(...framing.pos);
@@ -760,7 +770,6 @@ export function BimViewport({
       },
       rebuildModel: (
         nextItems,
-        typology,
         mode,
         phase,
         selectedId,
@@ -772,7 +781,7 @@ export function BimViewport({
           currentGenerated.dispose();
           currentGenerated = null;
         }
-        currentGenerated = buildDynamicBimModel(nextItems, typology, isSoftwareGl);
+        currentGenerated = buildDynamicBimModel(nextItems, isSoftwareGl);
         modelHolder.add(currentGenerated.group);
         if (animateReveal && currentGenerated.interactiveMeshes.length > 0) {
           modelHolder.scale.set(1, 0.86, 1);
@@ -829,27 +838,28 @@ export function BimViewport({
     sceneApiRef.current?.applyTheme(theme);
   }, [theme]);
 
-  // Rebuild dynamic geometry when BOQ items or typology change, and glide camera on typology switch
+  // Rebuild pure data-driven 3D geometry whenever active BOQ quantities/coordinates update
   useEffect(() => {
-    const typologyChanged = prevTypologyRef.current !== resolvedTypology;
-    prevTypologyRef.current = resolvedTypology;
+    const activeCount = items.filter((it) => it.quantity > 0).length;
+    const firstActivation =
+      prevActiveCountRef.current === 0 && activeCount > 0;
+    prevActiveCountRef.current = activeCount;
 
     sceneApiRef.current?.rebuildModel(
       items,
-      resolvedTypology,
       dimensionMode,
       timelinePhase,
       selectedItemId,
       isolatedMode,
-      typologyChanged
+      firstActivation
     );
 
-    if (typologyChanged) {
+    if (firstActivation) {
       const targetPreset = activePresetRef.current ?? 'iso';
       setActivePreset(targetPreset);
-      sceneApiRef.current?.setCameraPreset(targetPreset, resolvedTypology, 920);
+      sceneApiRef.current?.setCameraPreset(targetPreset, 820);
     }
-  }, [items, resolvedTypology]);
+  }, [items]);
 
   // Update 4D visibility, 5D cost coloring, and selected mesh isolation/highlight
   useEffect(() => {
@@ -889,26 +899,6 @@ export function BimViewport({
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
-            <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300">
-              <span>{t.bim.typologyLabel}:</span>
-              <select
-                value={typologySelection}
-                onChange={(e) =>
-                  onChangeTypology(e.target.value as TypologySelection)
-                }
-                className="px-2.5 py-1 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#C59B4E]"
-              >
-                <option value="auto">
-                  {t.bim.typologies.auto} ({t.bim.typologies[resolvedTypology]})
-                </option>
-                <option value="villa">{t.bim.typologies.villa}</option>
-                <option value="warehouse">{t.bim.typologies.warehouse}</option>
-                <option value="boundary_only">
-                  {t.bim.typologies.boundary_only}
-                </option>
-              </select>
-            </label>
-
             <span
               dir="ltr"
               className="text-xs font-mono tabular-nums text-[#38BDF8]"
@@ -947,7 +937,10 @@ export function BimViewport({
                 {dimensionMode.toUpperCase()}
               </span>
               <span aria-hidden="true">·</span>
-              <span>{t.bim.typologies[resolvedTypology]}</span>
+              <span className="tabular-nums">
+                {activeItems.length}{' '}
+                {lang === 'ar' ? 'بند نشط' : 'active'}
+              </span>
             </div>
 
             {isolatedMode && selectedItem && (
@@ -1121,6 +1114,29 @@ export function BimViewport({
             </div>
           )}
 
+          {/* Zone Color Legend Strip for 3D / 4D Modes */}
+          {dimensionMode !== '5d' && activeItems.length > 0 && (
+            <div className="px-2 pb-1.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+              <span>
+                {lang === 'ar' ? 'ألوان المناطق الهندسية:' : 'Engineering Zones:'}
+              </span>
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-[#22D3EE]" />
+                  <span>{t.boq.zones.mainBuilding}</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-[#F59E0B]" />
+                  <span>{t.boq.zones.annexes}</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-xs bg-[#10B981]" />
+                  <span>{t.boq.zones.boundaryWall}</span>
+                </span>
+              </div>
+            </div>
+          )}
+
           {/* 5D Cost Legend Strip */}
           {dimensionMode === '5d' && (
             <div className="px-2 pb-2 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-700 dark:text-slate-300">
@@ -1179,11 +1195,7 @@ export function BimViewport({
                 type="button"
                 onClick={() => {
                   setActivePreset('iso');
-                  sceneApiRef.current?.setCameraPreset(
-                    'iso',
-                    resolvedTypology,
-                    680
-                  );
+                  sceneApiRef.current?.setCameraPreset('iso', 680);
                 }}
                 aria-pressed={activePreset === 'iso'}
                 className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
@@ -1199,11 +1211,7 @@ export function BimViewport({
                 type="button"
                 onClick={() => {
                   setActivePreset('top');
-                  sceneApiRef.current?.setCameraPreset(
-                    'top',
-                    resolvedTypology,
-                    680
-                  );
+                  sceneApiRef.current?.setCameraPreset('top', 680);
                 }}
                 aria-pressed={activePreset === 'top'}
                 className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
@@ -1219,11 +1227,7 @@ export function BimViewport({
                 type="button"
                 onClick={() => {
                   setActivePreset('front');
-                  sceneApiRef.current?.setCameraPreset(
-                    'front',
-                    resolvedTypology,
-                    680
-                  );
+                  sceneApiRef.current?.setCameraPreset('front', 680);
                 }}
                 aria-pressed={activePreset === 'front'}
                 className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
@@ -1260,11 +1264,7 @@ export function BimViewport({
                 type="button"
                 onClick={() => {
                   setActivePreset('iso');
-                  sceneApiRef.current?.setCameraPreset(
-                    'iso',
-                    resolvedTypology,
-                    720
-                  );
+                  sceneApiRef.current?.setCameraPreset('iso', 720);
                 }}
                 title={t.bim.cameras.reset}
                 aria-label={t.bim.cameras.reset}

@@ -4,7 +4,7 @@ import { resolveDisplayProjectMetadata } from '../services/reportExport';
 import {
   BOQ_CATEGORIES,
   FINISHING_SUBSECTIONS,
-  isLumpSumDuplicateExempt,
+  getCleanBoqStatusDisplay,
   type BoqItem,
   type ProjectMetadata,
 } from '../types/boq';
@@ -14,21 +14,6 @@ interface BoqPrintSheetProps {
   items: BoqItem[];
   lang: Language;
   projectMetadata: ProjectMetadata;
-}
-
-function statusArabic(item: BoqItem): string {
-  if (item.responsibility === 'by_owner' || item.auditStatus === 'by_owner') {
-    return 'على المالك';
-  }
-  switch (item.auditStatus) {
-    case 'needs_audit':
-      return 'يحتاج تدقيق';
-    case 'estimated':
-      return 'تقديري';
-    case 'priced':
-    default:
-      return 'مسعّر';
-  }
 }
 
 export function BoqPrintSheet({
@@ -147,12 +132,8 @@ export function BoqPrintSheet({
             const renderRow = (item: BoqItem, idx: number) => {
               const isByOwner = item.responsibility === 'by_owner';
               const lineTotal = isByOwner ? 0 : item.quantity * item.unitPrice;
-              const isDuplicateAlert =
-                !isLumpSumDuplicateExempt(item.unit, item.quantity) &&
-                Boolean(
-                  item.possibleDuplicate ||
-                    (item.conflicts.length > 0 && item.auditStatus === 'needs_audit')
-                );
+              const cleanStatus = getCleanBoqStatusDisplay(item, lang);
+              const isDuplicateAlert = cleanStatus.tone === 'conflict';
               const formulaText =
                 item.dimensionFormula?.trim() ||
                 item.missingDimensionNote?.trim() ||
@@ -197,7 +178,7 @@ export function BoqPrintSheet({
                     {formatAed(lineTotal)}
                   </td>
                   <td className="border border-slate-300 px-2 py-1 text-center">
-                    {statusArabic(item)}
+                    {cleanStatus.text}
                   </td>
                   <td
                     dir="auto"

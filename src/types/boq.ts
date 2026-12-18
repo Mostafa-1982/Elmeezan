@@ -2,6 +2,7 @@ import {
   FINISHING_SUBSECTIONS,
   REFERENCE_BOQ_CATALOG,
   STANDARD_BOQ_CATEGORIES,
+  getCatalogEntryByKeyOrSn,
   getCatalogOrderForKey,
   getCatalogSnForKey,
   matchReferenceCatalogItem,
@@ -9,6 +10,10 @@ import {
   type ApprovedBoqUnit,
   type FinishingSubSectionId,
 } from '../data/referenceCatalog';
+import {
+  evaluateDimensionFormula,
+  extractPreservedAreaSqm,
+} from '../services/formulaEvaluator';
 
 export { FINISHING_SUBSECTIONS };
 export type { ApprovedBoqUnit, FinishingSubSectionId };
@@ -43,6 +48,15 @@ export interface BoqZones {
   mainBuilding: number;
   annexes: number;
   boundaryWall: number;
+}
+
+export interface ZoneSourceRecord {
+  fileName: string;
+  pageNumber: number;
+  discipline: EngineeringDiscipline;
+  quantitySource?: QuantitySourceType;
+  titleBlock?: string;
+  governingPriority?: 1 | 2 | 3;
 }
 
 export type BoqSourceShapeType = 'box' | 'polyline' | 'polygon' | 'points';
@@ -84,6 +98,7 @@ export interface BoqConflictOccurrence {
   fileName: string;
   pageNumber: number;
   discipline: EngineeringDiscipline;
+  zone?: BoqZoneKey;
   detectedQuantity: number;
   quantitySource?: QuantitySourceType;
   dimensionFormula?: string;
@@ -109,6 +124,12 @@ export interface BoqItem {
   missingDimensionNote?: string;
   possibleDuplicate?: boolean;
   isSectionPlaceholder?: boolean;
+  governingPriority?: 1 | 2 | 3;
+  titleBlockIdentity?: string;
+  sheetDiscipline?: EngineeringDiscipline;
+  zoneSources?: Partial<Record<BoqZoneKey, ZoneSourceRecord>>;
+  extractedAreaSqm?: number;
+  pendingDepthPrompt?: boolean;
   psPcRate: number | null;
   unitPrice: number;
   savedUnitPrice: number;
@@ -123,10 +144,13 @@ export interface BoqItem {
 
 export interface ExtractedPdfItemPayload {
   code?: string;
+  catalogKey?: string;
   canonicalKey?: string;
   categoryId?: string;
   subCategory?: string;
   discipline?: EngineeringDiscipline;
+  sheetZone?: BoqZoneKey;
+  titleBlockIdentity?: string;
   nameAr: string;
   nameEn: string;
   unit: string;
@@ -142,6 +166,8 @@ export interface ExtractedPdfItemPayload {
   dimensionFormula?: string;
   quantitySource?: QuantitySourceType;
   missingDimensionNote?: string;
+  extractedAreaSqm?: number;
+  pendingDepthPrompt?: boolean;
   psPcRate?: number | null;
   unitPrice: number;
   responsibility?: PricingResponsibility;
@@ -357,19 +383,25 @@ export function normalizeCanonicalKey(
   nameEn: string,
   categoryId: string
 ): string {
+  const refByKey = getCatalogEntryByKeyOrSn(rawKey);
+  if (refByKey) return refByKey.key;
+
   const text = `${nameAr} ${nameEn}`.toLowerCase();
   if (text.includes('سور') || text.includes('boundary wall') || text.includes('perimeter wall')) {
-    return 'shared_boundary_wall';
+    return '16_compound_boundary_wall';
   }
   if (text.includes('منهول') || text.includes('مناهيل') || text.includes('manhole')) {
-    return 'shared_manholes';
+    return '13_sanitary_telecom_electrical_manholes';
   }
   if (text.includes('حصنتك') || text.includes('hasantak')) {
-    return 'shared_hasantak_system';
+    return '16_smoke_detector_hasantak';
   }
-  if (text.includes('خزان أرضي') || text.includes('underground water tank')) {
-    return 'shared_underground_tank';
+  if (text.includes('خزان أرضي') || text.includes('underground water tank') || text.includes('grundfos')) {
+    return '13_water_tanks_grundfos_pumps';
   }
+
+  const refMatch = matchReferenceCatalogItem(nameEn, nameAr, categoryId);
+  if (refMatch) return refMatch.key;
 
   const cleaned = (rawKey || '')
     .trim()
@@ -387,6 +419,60 @@ export function normalizeCanonicalKey(
     .replace(/^_+|_+$/g, '')
     .slice(0, 40);
   return `${categoryId}_${fallback || nameAr.trim().slice(0, 24)}`;
+}
+
+export function detectTitleBlockZoneHint(
+  titleBlockIdentity?: string,
+  contextText?: string
+): BoqZoneKey | null {
+  const text = `${titleBlockIdentity || ''} ${contextText || ''}`.toLowerCase();
+  if (!text.trim()) return null;
+
+  if (
+    text.includes('boundary wall') ||
+    text.includes('compound wall') ||
+    text.includes('perimeter wall') ||
+    text.includes('compound/boundary') ||
+    text.includes('fence') ||
+    text.includes('السور')
+  ) {
+    return 'boundaryWall';
+  }
+
+  if (
+    text.includes('services block') ||
+    text.includes('service block') ||
+    text.includes('pro. gym') ||
+    text.includes('pro gym') ||
+    text.includes('gym') ||
+    text.includes('driver') ||
+    text.includes('maid') ||
+    text.includes('guard') ||
+    text.includes('annex') ||
+    text.includes('outhouse') ||
+    text.includes('external majlis') ||
+    text.includes('external kitchen') ||
+    text.includes('ملاحق') ||
+    text.includes('ملحق') ||
+    text.includes('غرفة حارس') ||
+    text.includes('بلوك خدمات')
+  ) {
+    return 'annexes';
+  }
+
+  if (
+    text.includes('gr villa') ||
+    text.includes('main villa') ||
+    text.includes('main building') ||
+    text.includes('warehouse') ||
+    text.includes('shed') ||
+    text.includes('فيلا') ||
+    text.includes('مبنى رئيسي')
+  ) {
+    return 'mainBuilding';
+  }
+
+  return null;
 }
 
 export function normalizeQuantitySource(
@@ -415,13 +501,19 @@ export function normalizeQuantitySource(
   if (s === 'بُعد مكتوب' || s === 'بعد مكتوب' || s.includes('مكتوب') || s.toLowerCase().includes('written')) {
     return 'بُعد مكتوب';
   }
+  // Explicit zero non-applicable items (e.g. steel roof with 0 concrete slab) should not invent incomplete errors
+  if (quantity === 0 && dimensionFormula && (dimensionFormula.includes('غير منطبق') || dimensionFormula.includes('حديد') || dimensionFormula.includes('truss') || dimensionFormula.includes('metal'))) {
+    return 'بُعد مكتوب';
+  }
   if (quantity <= 0 || !dimensionFormula || dimensionFormula.trim().length === 0) {
     return 'غير مكتمل';
   }
   return 'بُعد مكتوب';
 }
 
-function sourcePriorityRank(src?: QuantitySourceType): number {
+function sourcePriorityRank(src?: QuantitySourceType, governingPriority?: 1 | 2 | 3): number {
+  if (governingPriority === 1) return 5; // Manual calibrated PDF measurement
+  if (governingPriority === 2) return 4; // Governing explicit schedule
   switch (src) {
     case 'جدول صريح':
       return 4;
@@ -457,6 +549,84 @@ export function isLumpSumDuplicateExempt(unit: string, qty: number): boolean {
   return false;
 }
 
+function isDistinctIdScheduleFormula(formula?: string): boolean {
+  if (!formula) return false;
+  const matches = formula.match(/\b(?:MH|F|C|D|W|SD|B|TB|AC)\s*\d+[A-Za-z]?\b/gi);
+  if (!matches) return false;
+  const unique = new Set(matches.map((m) => m.toUpperCase().replace(/\s+/g, '')));
+  return unique.size >= 2;
+}
+
+export interface CleanBoqStatusDisplay {
+  text: string;
+  tone: 'empty' | 'by_owner' | 'missing_dim' | 'conflict';
+}
+
+/**
+ * Clean Status Rule:
+ * - Leaves cell completely empty ("") for normal calculated or zero non-applicable items.
+ * - Never shows «مُسعَّر» or «تقديري» anywhere.
+ * - Shows «على المالك» strictly for by_owner items.
+ * - Shows alert ONLY for true missing dimension on an existing drawing element,
+ *   OR true conflict (different values in same zone + same governing sheet).
+ */
+export function getCleanBoqStatusDisplay(
+  item: Pick<
+    BoqItem,
+    | 'responsibility'
+    | 'unit'
+    | 'quantity'
+    | 'possibleDuplicate'
+    | 'quantitySource'
+    | 'missingDimensionNote'
+    | 'auditStatus'
+    | 'extractedAreaSqm'
+    | 'pendingDepthPrompt'
+  >,
+  lang: 'ar' | 'en' = 'ar'
+): CleanBoqStatusDisplay {
+  if (item.responsibility === 'by_owner') {
+    return {
+      text: lang === 'en' ? 'By Owner' : 'على المالك',
+      tone: 'by_owner',
+    };
+  }
+
+  const lsExempt = isLumpSumDuplicateExempt(item.unit, item.quantity);
+
+  if (!lsExempt && item.quantity > 0 && item.possibleDuplicate) {
+    return {
+      text: lang === 'en' ? 'Conflict - Review Sheet' : 'تعارض - راجع اللوحة',
+      tone: 'conflict',
+    };
+  }
+
+  if (item.pendingDepthPrompt && (item.extractedAreaSqm ?? 0) > 0 && item.quantity === 0) {
+    return {
+      text:
+        lang === 'en'
+          ? `Area ${item.extractedAreaSqm} m² — Enter Depth`
+          : `مساحة ${item.extractedAreaSqm} م² — أدخل العمق`,
+      tone: 'missing_dim',
+    };
+  }
+
+  if (
+    !lsExempt &&
+    item.auditStatus === 'needs_audit' &&
+    (item.quantitySource === 'غير مكتمل' || Boolean(item.missingDimensionNote))
+  ) {
+    return {
+      text:
+        item.missingDimensionNote ||
+        (lang === 'en' ? 'Missing Dimension' : 'ينقص بُعد'),
+      tone: 'missing_dim',
+    };
+  }
+
+  return { text: '', tone: 'empty' };
+}
+
 function isBoundarySpecificItem(
   nameEn: string,
   nameAr: string,
@@ -489,12 +659,15 @@ function isAnnexSpecificItem(
   canonicalKey: string
 ): boolean {
   if (isBoundarySpecificItem(nameEn, nameAr, canonicalKey)) return false;
+  if (canonicalKey === '16_vertical_ladder_service_blocks') return true;
   const text = `${nameEn} ${nameAr}`.toLowerCase();
   const hasAnnex =
     text.includes('annex') ||
+    text.includes('service block') ||
     text.includes('guard room') ||
     text.includes('ملحق') ||
     text.includes('الملاحق') ||
+    text.includes('ملاحق الخدمات') ||
     text.includes('غرفة حارس');
   const hasMain =
     text.includes('main building') ||
@@ -511,6 +684,7 @@ export function computeDefaultZones(params: {
   nameAr: string;
   canonicalKey: string;
   rawZones?: Partial<BoqZones> | null;
+  sheetZone?: BoqZoneKey | null;
 }): BoqZones {
   const qty = roundZoneQty(params.quantity);
   const raw = params.rawZones;
@@ -528,12 +702,10 @@ export function computeDefaultZones(params: {
     return { mainBuilding: 0, annexes: 0, boundaryWall: 0 };
   }
 
-  if (
-    isBoundarySpecificItem(params.nameEn, params.nameAr, params.canonicalKey)
-  ) {
+  if (params.sheetZone === 'boundaryWall' || isBoundarySpecificItem(params.nameEn, params.nameAr, params.canonicalKey)) {
     return { mainBuilding: 0, annexes: 0, boundaryWall: qty };
   }
-  if (isAnnexSpecificItem(params.nameEn, params.nameAr, params.canonicalKey)) {
+  if (params.sheetZone === 'annexes' || isAnnexSpecificItem(params.nameEn, params.nameAr, params.canonicalKey)) {
     return { mainBuilding: 0, annexes: qty, boundaryWall: 0 };
   }
   return { mainBuilding: qty, annexes: 0, boundaryWall: 0 };
@@ -547,7 +719,9 @@ export function normalizeBoqZoneKey(raw: unknown): BoqZoneKey {
     s === 'annexes' ||
     s === 'annex' ||
     s.includes('ملحق') ||
-    s.includes('ملاحق')
+    s.includes('ملاحق') ||
+    s.includes('service block') ||
+    s.includes('gym')
   ) {
     return 'annexes';
   }
@@ -622,7 +796,6 @@ export function normalizeSourceBoxes(
         ? rec.shapeType
         : undefined;
 
-    // Allow points or thin polylines (horizontal/vertical lines) while guarding degenerate empty boxes
     const isLineOrPoints =
       shapeType === 'polyline' || shapeType === 'points';
     if (!isLineOrPoints && (ymax - ymin < 4 || xmax - xmin < 4)) continue;
@@ -699,34 +872,32 @@ export function mergeSourceBoxes(
 }
 
 export function resolveCatalogEntryForItem(
-  item: Pick<BoqItem, 'canonicalKey' | 'nameEn' | 'nameAr' | 'categoryId'>
+  item: Pick<BoqItem, 'canonicalKey' | 'nameEn' | 'nameAr' | 'categoryId' | 'code'>
 ) {
-  if (item.canonicalKey) {
-    const direct = REFERENCE_BOQ_CATALOG.find(
-      (e) => e.key === item.canonicalKey
+  const byKeyOrSn = getCatalogEntryByKeyOrSn(item.canonicalKey, item.code);
+  if (byKeyOrSn) return byKeyOrSn;
+
+  if (item.canonicalKey === 'shared_boundary_wall') {
+    return REFERENCE_BOQ_CATALOG.find(
+      (e) => e.key === '16_compound_boundary_wall'
     );
-    if (direct) return direct;
-    if (item.canonicalKey === 'shared_boundary_wall') {
-      return REFERENCE_BOQ_CATALOG.find(
-        (e) => e.key === '16_compound_boundary_wall'
-      );
-    }
-    if (item.canonicalKey === 'shared_manholes') {
-      return REFERENCE_BOQ_CATALOG.find(
-        (e) => e.key === '13_manholes_cover_frame'
-      );
-    }
-    if (item.canonicalKey === 'shared_hasantak_system') {
-      return REFERENCE_BOQ_CATALOG.find(
-        (e) => e.key === '16_smoke_detector_hasantak'
-      );
-    }
-    if (item.canonicalKey === 'shared_underground_tank') {
-      return REFERENCE_BOQ_CATALOG.find(
-        (e) => e.key === '13_underground_water_tank'
-      );
-    }
   }
+  if (item.canonicalKey === 'shared_manholes') {
+    return REFERENCE_BOQ_CATALOG.find(
+      (e) => e.key === '13_sanitary_telecom_electrical_manholes'
+    );
+  }
+  if (item.canonicalKey === 'shared_hasantak_system') {
+    return REFERENCE_BOQ_CATALOG.find(
+      (e) => e.key === '16_smoke_detector_hasantak'
+    );
+  }
+  if (item.canonicalKey === 'shared_underground_tank') {
+    return REFERENCE_BOQ_CATALOG.find(
+      (e) => e.key === '13_water_tanks_grundfos_pumps'
+    );
+  }
+
   return matchReferenceCatalogItem(item.nameEn, item.nameAr, item.categoryId);
 }
 
@@ -738,6 +909,38 @@ function getCatalogKeyForItem(item: BoqItem): string | undefined {
   return ref?.key;
 }
 
+function scaleZonesToEvaluatedTotal(
+  zones: BoqZones,
+  targetTotal: number
+): BoqZones {
+  const cleanTarget = roundZoneQty(targetTotal);
+  if (cleanTarget <= 0) {
+    return { mainBuilding: 0, annexes: 0, boundaryWall: 0 };
+  }
+  const curSum = roundZoneQty(zones.mainBuilding + zones.annexes + zones.boundaryWall);
+  if (curSum <= 0) {
+    return { mainBuilding: cleanTarget, annexes: 0, boundaryWall: 0 };
+  }
+  if (Math.abs(curSum - cleanTarget) <= 0.01) {
+    return zones;
+  }
+  const activeZones = (['mainBuilding', 'annexes', 'boundaryWall'] as BoqZoneKey[]).filter(
+    (z) => zones[z] > 0
+  );
+  if (activeZones.length === 1) {
+    return {
+      mainBuilding: activeZones[0] === 'mainBuilding' ? cleanTarget : 0,
+      annexes: activeZones[0] === 'annexes' ? cleanTarget : 0,
+      boundaryWall: activeZones[0] === 'boundaryWall' ? cleanTarget : 0,
+    };
+  }
+  const ratio = cleanTarget / curSum;
+  const ann = roundZoneQty(zones.annexes * ratio);
+  const bnd = roundZoneQty(zones.boundaryWall * ratio);
+  const main = Math.max(0, roundZoneQty(cleanTarget - ann - bnd));
+  return { mainBuilding: main, annexes: ann, boundaryWall: bnd };
+}
+
 export function normalizeBoqItemFields(item: BoqItem): BoqItem {
   const isPlaceholder =
     Boolean(item.isSectionPlaceholder) ||
@@ -746,7 +949,7 @@ export function normalizeBoqItemFields(item: BoqItem): BoqItem {
   if (isPlaceholder) {
     return {
       ...item,
-      zones: item.zones || { mainBuilding: 0, annexes: 0, boundaryWall: 0 },
+      zones: { mainBuilding: 0, annexes: 0, boundaryWall: 0 },
       sourceBoxes: Array.isArray(item.sourceBoxes) ? item.sourceBoxes : [],
       possibleDuplicate: false,
     };
@@ -756,7 +959,9 @@ export function normalizeBoqItemFields(item: BoqItem): BoqItem {
   const unit = refMatch?.unit ?? normalizeApprovedUnit(item.unit);
   const nameAr = refMatch?.nameAr ?? item.nameAr;
   const nameEn = refMatch?.nameEn ?? item.nameEn;
-  const zones = computeDefaultZones({
+  const snCode = refMatch ? getCatalogSnForKey(refMatch.key) || item.code : item.code;
+
+  let zones = computeDefaultZones({
     quantity: item.quantity,
     unit,
     nameEn,
@@ -764,6 +969,19 @@ export function normalizeBoqItemFields(item: BoqItem): BoqItem {
     canonicalKey: refMatch?.key ?? item.canonicalKey,
     rawZones: item.zones,
   });
+
+  // Programmatically enforce arithmetic lock between dimensionFormula and QTY
+  const isLs = unit === 'LS' || unit === 'Item';
+  if (!isLs && item.dimensionFormula && item.quantitySource !== 'غير مكتمل') {
+    const evaluated = evaluateDimensionFormula(item.dimensionFormula);
+    const currentSum = roundZoneQty(
+      zones.mainBuilding + zones.annexes + zones.boundaryWall
+    );
+    if (evaluated !== null && Math.abs(evaluated - currentSum) > 0.01) {
+      zones = scaleZonesToEvaluatedTotal(zones, evaluated);
+    }
+  }
+
   const quantity = roundZoneQty(
     zones.mainBuilding + zones.annexes + zones.boundaryWall
   );
@@ -773,16 +991,52 @@ export function normalizeBoqItemFields(item: BoqItem): BoqItem {
     item.sourceFile?.pageNumber || 1
   );
   const lsExempt = isLumpSumDuplicateExempt(unit, quantity);
-  const possibleDuplicate = lsExempt ? false : Boolean(item.possibleDuplicate);
+  const possibleDuplicate =
+    lsExempt || quantity <= 0 ? false : Boolean(item.possibleDuplicate);
+
+  let responsibility: PricingResponsibility = item.responsibility;
+  let unitPrice = item.unitPrice;
+  let savedUnitPrice = item.savedUnitPrice;
+  let psPcRate = item.psPcRate;
+
+  if (refMatch) {
+    if (refMatch.psRate !== null) {
+      psPcRate = refMatch.psRate;
+    }
+    if (refMatch.byOwner) {
+      responsibility = 'by_owner';
+      unitPrice = 0;
+      savedUnitPrice = 0;
+    } else if (responsibility !== 'by_owner') {
+      unitPrice = refMatch.rate;
+      savedUnitPrice = refMatch.rate;
+    } else {
+      unitPrice = 0;
+    }
+  }
 
   let auditStatus = item.auditStatus;
-  if (lsExempt && item.responsibility !== 'by_owner' && auditStatus === 'needs_audit') {
-    auditStatus = item.unitPrice > 0 ? 'priced' : 'estimated';
+  if (responsibility === 'by_owner') {
+    auditStatus = 'by_owner';
+  } else if (lsExempt || quantity === 0) {
+    if (
+      quantity === 0 &&
+      !item.pendingDepthPrompt &&
+      item.quantitySource !== 'غير مكتمل' &&
+      !item.missingDimensionNote
+    ) {
+      auditStatus = 'priced';
+    } else if (lsExempt && auditStatus === 'needs_audit') {
+      auditStatus = 'priced';
+    }
   }
 
   return {
     ...item,
+    code: snCode,
     canonicalKey: refMatch?.key ?? item.canonicalKey,
+    categoryId: refMatch?.categoryId ?? item.categoryId,
+    subCategory: refMatch?.subCategory ?? item.subCategory,
     nameAr,
     nameEn,
     unit,
@@ -790,16 +1044,61 @@ export function normalizeBoqItemFields(item: BoqItem): BoqItem {
     quantity,
     sourceBoxes,
     possibleDuplicate,
+    psPcRate,
+    unitPrice,
+    savedUnitPrice,
+    responsibility,
     auditStatus,
   };
 }
 
+function createEmptyCatalogItem(
+  ref: (typeof REFERENCE_BOQ_CATALOG)[number]
+): BoqItem {
+  const sn = getCatalogSnForKey(ref.key) || `${Number(ref.categoryId)}.1`;
+  const catMeta = BOQ_CATEGORIES.find((c) => c.id === ref.categoryId);
+  const responsibility: PricingResponsibility = ref.byOwner ? 'by_owner' : 'priced';
+  const rate = ref.byOwner ? 0 : ref.rate;
+
+  return {
+    id: `cat_${ref.key}`,
+    code: sn,
+    canonicalKey: ref.key,
+    categoryId: ref.categoryId,
+    subCategory: ref.subCategory,
+    discipline: catMeta?.defaultDiscipline || 'general',
+    nameAr: ref.nameAr,
+    nameEn: ref.nameEn,
+    unit: ref.unit,
+    quantity: 0,
+    zones: { mainBuilding: 0, annexes: 0, boundaryWall: 0 },
+    sourceBoxes: [],
+    dimensionFormula: '—',
+    quantitySource: undefined,
+    missingDimensionNote: undefined,
+    possibleDuplicate: false,
+    isSectionPlaceholder: false,
+    psPcRate: ref.psRate,
+    unitPrice: rate,
+    savedUnitPrice: rate,
+    responsibility,
+    auditStatus: responsibility === 'by_owner' ? 'by_owner' : 'priced',
+    sourceFile: {
+      fileName: '—',
+      pageNumber: 0,
+    },
+    conflicts: [],
+  };
+}
+
 /**
- * Merges newly extracted PDF items cumulatively into existing BOQ items
- * while strictly preventing automatic summing of cross-sheet duplicates,
- * prioritizing explicit schedules over plan dimensions, keeping catalog
- * descriptions/units/SNs verbatim, exempting lump-sum items from duplicate
- * alerts, and synchronizing 3-zone breakdowns & Live Dimension Link boxes.
+ * Merges newly extracted PDF items cumulatively into existing BOQ items:
+ * - Strictly locks to the canonical catalog (zero placeholder rows, zero random items)
+ * - Binds page title block zone identity to isolate Main Building vs Annexes vs Boundary Wall
+ * - Enforces Priority Hierarchy: (1) Manual PDF Measurement > (2) Explicit Governing Schedule > (3) Plan Dimensions
+ * - Enforces programmatic formula-to-QTY alignment
+ * - Only raises duplicate conflict inside the SAME zone AND SAME governing sheet/discipline with two differing values
+ * - Preserves Excavation area when depth is missing so engineer can prompt/fill depth
  */
 export function mergeExtractedBoqItems(
   existing: BoqItem[],
@@ -807,15 +1106,14 @@ export function mergeExtractedBoqItems(
   fileName: string,
   fallbackDiscipline: EngineeringDiscipline
 ): { merged: BoqItem[]; addedCount: number; conflictsDetected: number } {
-  const next = existing.map((item) => {
-    const normalized = normalizeBoqItemFields(item);
-    return {
-      ...normalized,
-      zones: { ...normalized.zones },
-      sourceBoxes: [...normalized.sourceBoxes],
-      conflicts: [...normalized.conflicts],
-    };
-  });
+  const lockedBase = ensureAll16SectionsPopulated(existing);
+  const next = lockedBase.map((item) => ({
+    ...item,
+    zones: { ...item.zones },
+    sourceBoxes: [...item.sourceBoxes],
+    conflicts: [...item.conflicts],
+    zoneSources: item.zoneSources ? { ...item.zoneSources } : {},
+  }));
 
   let addedCount = 0;
   let conflictsDetected = 0;
@@ -828,269 +1126,382 @@ export function mergeExtractedBoqItems(
       raw.nameAr,
       raw.nameEn
     );
-    const refMatch = matchReferenceCatalogItem(
-      raw.nameEn,
-      raw.nameAr,
-      initialCategoryId
-    );
-    const categoryId = refMatch?.categoryId ?? initialCategoryId;
-    const subCategory: FinishingSubSectionId | undefined =
-      categoryId === '07'
-        ? raw.subCategory === '7.1' ||
-          raw.subCategory === '7.2' ||
-          raw.subCategory === '7.3'
-          ? raw.subCategory
-          : refMatch?.subCategory
-        : undefined;
 
-    const canonicalKey =
-      refMatch?.key ??
-      normalizeCanonicalKey(
-        raw.canonicalKey,
-        raw.nameAr,
-        raw.nameEn,
-        categoryId
-      );
-    const lockedNameAr =
-      refMatch?.nameAr ?? (raw.nameAr.trim() || raw.nameEn.trim());
-    const lockedNameEn =
-      refMatch?.nameEn ?? (raw.nameEn.trim() || raw.nameAr.trim());
+    const refMatch =
+      getCatalogEntryByKeyOrSn(raw.catalogKey || raw.canonicalKey, raw.code) ||
+      matchReferenceCatalogItem(raw.nameEn, raw.nameAr, initialCategoryId);
 
+    // Strictly lock to catalog items only; skip unmappable noise rather than breaking 67-item lock
+    if (!refMatch) continue;
+
+    const categoryId = refMatch.categoryId;
+    const canonicalKey = refMatch.key;
+    const lockedNameAr = refMatch.nameAr;
+    const lockedNameEn = refMatch.nameEn;
+    const normalizedUnit = refMatch.unit;
     const pageNumber = Math.max(1, Math.round(Number(raw.pageNumber) || 1));
-    const normalizedUnit = refMatch?.unit ?? normalizeApprovedUnit(raw.unit);
+
     const isLumpSumUnit =
       normalizedUnit === 'LS' || normalizedUnit === 'Item';
-    const missingDimensionNote = isLumpSumUnit
+    const rawMissingNote = isLumpSumUnit
       ? undefined
       : raw.missingDimensionNote?.trim() || undefined;
     const dimensionFormula = raw.dimensionFormula?.trim() || undefined;
-    const rawQuantity = Math.max(0, Number(raw.quantity) || 0);
-    const quantitySource = normalizeQuantitySource(
-      raw.quantitySource,
-      rawQuantity,
-      normalizedUnit,
-      dimensionFormula,
-      missingDimensionNote
-    );
-    const initialQty = isLumpSumUnit
-      ? rawQuantity > 0
-        ? rawQuantity
-        : 1
-      : quantitySource === 'غير مكتمل'
-        ? 0
-        : rawQuantity;
 
-    const zones = computeDefaultZones({
+    // Evaluate arithmetic formula programmatically whenever available
+    let evaluatedFormulaQty: number | null = null;
+    if (!isLumpSumUnit && dimensionFormula) {
+      evaluatedFormulaQty = evaluateDimensionFormula(dimensionFormula);
+    }
+
+    const rawScalarQty = Math.max(0, Number(raw.quantity) || 0);
+    const preferredQty =
+      evaluatedFormulaQty !== null && evaluatedFormulaQty > 0
+        ? evaluatedFormulaQty
+        : rawScalarQty;
+
+    // Check explicit non-applicable zero (e.g., 5.3 RCC Slab / 8.2 Combo Roof on steel truss buildings)
+    const isExplicitNonApplicableZero =
+      !isLumpSumUnit &&
+      preferredQty === 0 &&
+      !rawMissingNote &&
+      Boolean(
+        dimensionFormula &&
+          (dimensionFormula.includes('غير منطبق') ||
+            dimensionFormula.includes('حديد') ||
+            dimensionFormula.includes('معدني') ||
+            dimensionFormula.includes('truss') ||
+            dimensionFormula.includes('portal') ||
+            dimensionFormula.includes('metal') ||
+            dimensionFormula.includes('لا يوجد'))
+      );
+
+    const quantitySource = isExplicitNonApplicableZero
+      ? 'بُعد مكتوب'
+      : normalizeQuantitySource(
+          raw.quantitySource,
+          preferredQty,
+          normalizedUnit,
+          dimensionFormula,
+          rawMissingNote
+        );
+
+    const missingDimensionNote = isExplicitNonApplicableZero
+      ? undefined
+      : rawMissingNote;
+
+    // Excavation area preservation check (Section 02: 02_excavation)
+    const preservedArea =
+      canonicalKey === '02_excavation' &&
+      (quantitySource === 'غير مكتمل' || preferredQty === 0)
+        ? (typeof raw.extractedAreaSqm === 'number' && raw.extractedAreaSqm > 0
+            ? roundZoneQty(raw.extractedAreaSqm)
+            : extractPreservedAreaSqm(dimensionFormula, missingDimensionNote)) ?? undefined
+        : undefined;
+    const pendingDepthPrompt = Boolean(
+      preservedArea && preservedArea > 0 && preferredQty === 0
+    );
+
+    const initialQty = isLumpSumUnit
+      ? preferredQty > 0
+        ? preferredQty
+        : 1
+      : quantitySource === 'غير مكتمل' || isExplicitNonApplicableZero
+        ? 0
+        : preferredQty;
+
+    // Determine Zone from titleBlockIdentity -> sheetZone -> raw.zones -> catalog defaults
+    const titleBlockZone = detectTitleBlockZoneHint(
+      raw.titleBlockIdentity,
+      `${raw.nameEn} ${raw.nameAr} ${dimensionFormula || ''}`
+    );
+    const resolvedSheetZone = raw.sheetZone || titleBlockZone;
+
+    let incomingZones = computeDefaultZones({
       quantity: initialQty,
       unit: normalizedUnit,
       nameEn: lockedNameEn,
       nameAr: lockedNameAr,
       canonicalKey,
       rawZones: raw.zones,
+      sheetZone: resolvedSheetZone,
     });
+
+    if (
+      !isLumpSumUnit &&
+      evaluatedFormulaQty !== null &&
+      evaluatedFormulaQty > 0 &&
+      Math.abs(
+        evaluatedFormulaQty -
+          (incomingZones.mainBuilding +
+            incomingZones.annexes +
+            incomingZones.boundaryWall)
+      ) > 0.01
+    ) {
+      incomingZones = scaleZonesToEvaluatedTotal(incomingZones, evaluatedFormulaQty);
+    }
+
     const quantity = roundZoneQty(
-      zones.mainBuilding + zones.annexes + zones.boundaryWall
+      incomingZones.mainBuilding +
+        incomingZones.annexes +
+        incomingZones.boundaryWall
     );
+
     const incomingBoxes = normalizeSourceBoxes(
       raw.sourceBoxes,
       fileName,
       pageNumber
-    );
-    const isLsExempt = isLumpSumDuplicateExempt(normalizedUnit, quantity);
+    ).map((b) => ({
+      ...b,
+      zone: resolvedSheetZone || b.zone,
+    }));
 
-    const incomingCodeNorm = (raw.code || '').trim().toLowerCase();
-    const incomingArNorm = normalizeComparableText(lockedNameAr);
-    const incomingEnNorm = normalizeComparableText(lockedNameEn);
+    const targetIndex = next.findIndex((it) => it.canonicalKey === canonicalKey);
+    if (targetIndex === -1) continue;
 
-    // Match by canonicalKey (or shared equivalents), explicit matching item code, or normalized Arabic/English description
-    const matchIndex = next.findIndex((item) => {
-      if (
-        item.isSectionPlaceholder ||
-        item.canonicalKey.startsWith('placeholder_section_')
-      ) {
-        return false;
+    const target = next[targetIndex];
+    target.sourceBoxes = mergeSourceBoxes(target.sourceBoxes, incomingBoxes);
+    if (raw.titleBlockIdentity && !target.titleBlockIdentity) {
+      target.titleBlockIdentity = raw.titleBlockIdentity.trim();
+    }
+
+    if (pendingDepthPrompt && preservedArea) {
+      target.extractedAreaSqm = preservedArea;
+      target.pendingDepthPrompt = true;
+      target.dimensionFormula =
+        dimensionFormula ||
+        `مساحة الحفر المقاسة = ${preservedArea} م² — أدخل العمق (م)`;
+      target.missingDimensionNote =
+        missingDimensionNote || `مساحة ${preservedArea} م² — أدخل العمق`;
+      target.quantitySource = 'غير مكتمل';
+      if (target.responsibility !== 'by_owner') {
+        target.auditStatus = 'needs_audit';
       }
-      if (item.canonicalKey === canonicalKey) return true;
-      const existingRef = resolveCatalogEntryForItem(item);
-      if (refMatch && existingRef && refMatch.key === existingRef.key) {
-        return true;
-      }
-      const itemCodeNorm = item.code.trim().toLowerCase();
-      if (
-        incomingCodeNorm.length >= 2 &&
-        itemCodeNorm.length >= 2 &&
-        incomingCodeNorm === itemCodeNorm &&
-        item.categoryId === categoryId
-      ) {
-        return true;
-      }
-      if (
-        incomingArNorm.length >= 4 &&
-        normalizeComparableText(item.nameAr) === incomingArNorm
-      ) {
-        return true;
-      }
-      if (
-        incomingEnNorm.length >= 4 &&
-        normalizeComparableText(item.nameEn) === incomingEnNorm
-      ) {
-        return true;
-      }
-      return false;
-    });
-
-    if (matchIndex !== -1) {
-      const target = next[matchIndex];
-      target.sourceBoxes = mergeSourceBoxes(target.sourceBoxes, incomingBoxes);
-
-      const alreadyRecorded =
-        (target.sourceFile.fileName === fileName &&
-          target.sourceFile.pageNumber === pageNumber) ||
-        target.conflicts.some(
-          (c) => c.fileName === fileName && c.pageNumber === pageNumber
-        );
-
-      if (!alreadyRecorded) {
-        const incomingRank = sourcePriorityRank(quantitySource);
-        const existingRank = sourcePriorityRank(target.quantitySource);
-        const adoptedSchedulePriority =
-          incomingRank > existingRank && quantity > 0;
-
-        if (adoptedSchedulePriority) {
-          target.zones = zones;
-          target.quantity = quantity;
-          target.quantitySource = quantitySource;
-          target.dimensionFormula = dimensionFormula || target.dimensionFormula;
-          target.missingDimensionNote = missingDimensionNote;
-        }
-
-        const targetLsExempt = isLumpSumDuplicateExempt(
-          target.unit,
-          target.quantity
-        );
-        const conflictNoteAr =
-          raw.overlapNoteAr ||
-          (adoptedSchedulePriority
-            ? `احتمال تكرار - راجع المرجع: رُصد البند أيضاً في ${fileName} (ص ${pageNumber}) بمصدر «${quantitySource}» (${quantity} ${normalizedUnit}). تم اعتماد أولوية الجدول الصريح دون جمع تلقائي.`
-            : `احتمال تكرار - راجع المرجع: ظهر البند أيضاً في ${fileName} (ص ${pageNumber}) بمصدر «${quantitySource}» وكمية ${quantity} ${normalizedUnit}. تم منع الجمع التلقائي.`);
-        const conflictNoteEn =
-          raw.overlapNoteEn ||
-          (adoptedSchedulePriority
-            ? `Possible duplicate - Review Reference: also found in ${fileName} (p.${pageNumber}) via "${quantitySource}" (${quantity} ${normalizedUnit}). Explicit schedule prioritized without summing.`
-            : `Possible duplicate - Review Reference: also found in ${fileName} (p.${pageNumber}) via "${quantitySource}" with qty ${quantity} ${normalizedUnit}. Auto-summing prevented.`);
-
-        target.conflicts.push({
-          fileName,
-          pageNumber,
-          discipline,
-          detectedQuantity: quantity,
-          quantitySource,
-          dimensionFormula,
-          noteAr: conflictNoteAr,
-          noteEn: conflictNoteEn,
-        });
-
-        // Exempt Lump-Sum items (unit LS or Item === 1) from duplicate alerts in table
-        if (targetLsExempt || isLsExempt) {
-          target.possibleDuplicate = false;
-        } else {
-          target.possibleDuplicate = true;
-          if (target.responsibility !== 'by_owner') {
-            target.auditStatus = 'needs_audit';
-          }
-          conflictsDetected++;
-        }
+      if (target.sourceFile.fileName === '—') {
+        target.sourceFile = { fileName, pageNumber };
+        addedCount++;
       }
       continue;
     }
 
-    let responsibility: PricingResponsibility =
-      raw.responsibility === 'by_owner' || refMatch?.byOwner
-        ? 'by_owner'
-        : 'priced';
-    let rawRate = Math.max(0, Number(raw.unitPrice) || 0);
-    let psPcRate =
-      raw.psPcRate !== undefined &&
-      raw.psPcRate !== null &&
-      Number.isFinite(Number(raw.psPcRate)) &&
-      Number(raw.psPcRate) > 0
-        ? Number(raw.psPcRate)
-        : null;
+    // Check if target is currently untouched (initial empty catalog row)
+    const isUntouchedTarget =
+      target.quantity === 0 &&
+      target.sourceFile.fileName === '—' &&
+      target.sourceFile.pageNumber === 0 &&
+      !target.pendingDepthPrompt;
 
-    if (refMatch) {
-      if (refMatch.psRate !== null) {
-        psPcRate = refMatch.psRate;
-      }
-      if (refMatch.byOwner) {
-        responsibility = 'by_owner';
-        rawRate = 0;
-      } else if (responsibility !== 'by_owner') {
-        rawRate = refMatch.rate;
-      }
-    }
-
-    let auditStatus: BoqAuditStatus;
-    if (responsibility === 'by_owner') {
-      auditStatus = 'by_owner';
-    } else if (isLumpSumUnit) {
-      auditStatus = refMatch || rawRate > 0 ? 'priced' : 'estimated';
-    } else if (
-      quantity === 0 ||
-      quantitySource === 'غير مكتمل' ||
-      Boolean(missingDimensionNote) ||
-      raw.auditStatus === 'needs_audit'
-    ) {
-      auditStatus = 'needs_audit';
-    } else if (raw.auditStatus === 'estimated') {
-      auditStatus = 'estimated';
-    } else if (refMatch) {
-      auditStatus = 'priced';
-    } else {
-      auditStatus = raw.auditStatus || (rawRate > 0 ? 'priced' : 'needs_audit');
-    }
+    const incomingPriority: 2 | 3 = quantitySource === 'جدول صريح' ? 2 : 3;
 
     const finalFormula = isLumpSumUnit
       ? dimensionFormula && !dimensionFormula.includes('ينقص')
         ? dimensionFormula
         : `بند مقطوع قياسي (${quantity} ${normalizedUnit})`
-      : dimensionFormula ||
-        missingDimensionNote ||
-        (quantitySource === 'غير مكتمل'
-          ? 'ينقص تحديد بُعد أو عدد صريح في اللوحة'
-          : `${quantity} ${normalizedUnit}`);
+      : isExplicitNonApplicableZero
+        ? dimensionFormula || '0 (غير منطبق على الهيكل المعدني)'
+        : dimensionFormula ||
+          missingDimensionNote ||
+          (quantitySource === 'غير مكتمل'
+            ? 'ينقص تحديد بُعد أو عدد صريح في اللوحة'
+            : `${quantity} ${normalizedUnit}`);
 
-    const catalogSn = refMatch ? getCatalogSnForKey(refMatch.key) : undefined;
+    if (isUntouchedTarget) {
+      target.zones = incomingZones;
+      target.quantity = quantity;
+      target.quantitySource = quantitySource;
+      target.dimensionFormula = finalFormula;
+      target.missingDimensionNote = missingDimensionNote;
+      target.governingPriority = incomingPriority;
+      target.sheetDiscipline = discipline;
+      target.sourceFile = { fileName, pageNumber };
+      target.possibleDuplicate = false;
 
-    next.push({
-      id: `boq_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
-      code: catalogSn || `${Number(categoryId)}.0`,
-      canonicalKey,
-      categoryId,
-      subCategory,
-      discipline,
-      nameAr: lockedNameAr,
-      nameEn: lockedNameEn,
-      unit: normalizedUnit,
-      quantity,
-      zones,
-      sourceBoxes: incomingBoxes,
-      dimensionFormula: finalFormula,
-      quantitySource,
-      missingDimensionNote,
-      possibleDuplicate: false,
-      isSectionPlaceholder: false,
-      psPcRate,
-      unitPrice: responsibility === 'by_owner' ? 0 : rawRate,
-      savedUnitPrice: rawRate,
-      responsibility,
-      auditStatus,
-      sourceFile: {
-        fileName,
-        pageNumber,
-      },
-      conflicts: [],
-    });
-    addedCount++;
+      (['mainBuilding', 'annexes', 'boundaryWall'] as BoqZoneKey[]).forEach((zk) => {
+        if (incomingZones[zk] > 0) {
+          target.zoneSources![zk] = {
+            fileName,
+            pageNumber,
+            discipline,
+            quantitySource,
+            titleBlock: raw.titleBlockIdentity,
+            governingPriority: incomingPriority,
+          };
+        }
+      });
+
+      if (target.responsibility === 'by_owner') {
+        target.auditStatus = 'by_owner';
+      } else if (isLumpSumUnit || isExplicitNonApplicableZero) {
+        target.auditStatus = 'priced';
+      } else if (quantitySource === 'غير مكتمل' || Boolean(missingDimensionNote)) {
+        target.auditStatus = 'needs_audit';
+      } else {
+        target.auditStatus = 'priced';
+      }
+
+      if (quantity > 0 || isExplicitNonApplicableZero) {
+        addedCount++;
+      }
+      continue;
+    }
+
+    // Target already had prior extraction/manual measurements — apply Zone-by-Zone Priority & Strict Conflict Check
+    const targetLsExempt = isLumpSumDuplicateExempt(target.unit, target.quantity);
+    const incomingLsExempt = isLumpSumDuplicateExempt(normalizedUnit, quantity);
+
+    if (isExplicitNonApplicableZero && target.quantity === 0) {
+      target.dimensionFormula = finalFormula;
+      target.missingDimensionNote = undefined;
+      target.quantitySource = 'بُعد مكتوب';
+      if (target.responsibility !== 'by_owner') {
+        target.auditStatus = 'priced';
+      }
+      continue;
+    }
+
+    if (quantity <= 0) {
+      // Do NOT overwrite an already-extracted item with 0 or raise duplicate warnings on 0
+      continue;
+    }
+
+    const activeZones: BoqZoneKey[] = (
+      ['mainBuilding', 'annexes', 'boundaryWall'] as BoqZoneKey[]
+    ).filter((zk) => incomingZones[zk] > 0);
+
+    for (const zk of activeZones) {
+      const incZoneQty = incomingZones[zk];
+      const existingZoneQty = target.zones[zk] || 0;
+      const existingZoneSrc = target.zoneSources?.[zk];
+
+      // Rule 1: Manual calibrated measurement (Priority 1) is NEVER overwritten by AI
+      if (existingZoneSrc?.governingPriority === 1) {
+        continue;
+      }
+
+      // Zone was previously empty (e.g. Annexes added after Main Building!) -> add cleanly with NO duplicate warning!
+      if (existingZoneQty <= 0) {
+        target.zones[zk] = incZoneQty;
+        target.zoneSources![zk] = {
+          fileName,
+          pageNumber,
+          discipline,
+          quantitySource,
+          titleBlock: raw.titleBlockIdentity,
+          governingPriority: incomingPriority,
+        };
+        target.quantity = roundZoneQty(
+          target.zones.mainBuilding +
+            target.zones.annexes +
+            target.zones.boundaryWall
+        );
+        const zoneTag =
+          zk === 'mainBuilding'
+            ? 'مبنى رئيسي'
+            : zk === 'annexes'
+              ? 'ملاحق'
+              : 'سور';
+        target.dimensionFormula =
+          target.dimensionFormula && target.dimensionFormula !== '—'
+            ? `${target.dimensionFormula} | ${zoneTag}: ${finalFormula}`
+            : `${zoneTag}: ${finalFormula}`;
+        if (target.responsibility !== 'by_owner' && target.auditStatus === 'needs_audit' && !target.possibleDuplicate) {
+          target.auditStatus = 'priced';
+          target.missingDimensionNote = undefined;
+        }
+        addedCount++;
+        continue;
+      }
+
+      // Same zone already has a value -> check same file+page idempotency
+      const sameSourcePage =
+        (existingZoneSrc?.fileName === fileName &&
+          existingZoneSrc?.pageNumber === pageNumber) ||
+        target.conflicts.some(
+          (c) =>
+            c.fileName === fileName &&
+            c.pageNumber === pageNumber &&
+            (!c.zone || c.zone === zk)
+        );
+      if (sameSourcePage) continue;
+
+      // Exempt Lump-Sum or distinct-ID schedules
+      if (
+        targetLsExempt ||
+        incomingLsExempt ||
+        isDistinctIdScheduleFormula(finalFormula) ||
+        isDistinctIdScheduleFormula(target.dimensionFormula)
+      ) {
+        continue;
+      }
+
+      // Priority check within the SAME zone: Explicit Schedule (2) > Plan Reading (3)
+      const existingRank = sourcePriorityRank(
+        existingZoneSrc?.quantitySource || target.quantitySource,
+        existingZoneSrc?.governingPriority
+      );
+      const incomingRank = sourcePriorityRank(quantitySource, incomingPriority);
+
+      if (incomingRank > existingRank) {
+        target.zones[zk] = incZoneQty;
+        target.zoneSources![zk] = {
+          fileName,
+          pageNumber,
+          discipline,
+          quantitySource,
+          titleBlock: raw.titleBlockIdentity,
+          governingPriority: incomingPriority,
+        };
+        target.quantity = roundZoneQty(
+          target.zones.mainBuilding +
+            target.zones.annexes +
+            target.zones.boundaryWall
+        );
+        target.quantitySource = quantitySource;
+        target.dimensionFormula = finalFormula;
+        target.missingDimensionNote = missingDimensionNote;
+        // Upgrading from lower priority plan reading to higher priority governing schedule cleanly resolves without false conflict
+        continue;
+      }
+
+      // Strict conflict trigger: SAME zone + SAME discipline/governing role + genuinely DIFFERENT numbers
+      const existingDiscipline =
+        existingZoneSrc?.discipline || target.sheetDiscipline || target.discipline;
+      const sameGoverningSheetType =
+        existingDiscipline === discipline && incomingRank === existingRank;
+      const isDifferentValue = Math.abs(incZoneQty - existingZoneQty) > 0.01;
+
+      if (sameGoverningSheetType && isDifferentValue) {
+        const zoneAr =
+          zk === 'mainBuilding'
+            ? 'المبنى الرئيسي'
+            : zk === 'annexes'
+              ? 'الملاحق'
+              : 'السور';
+        const zoneEn =
+          zk === 'mainBuilding'
+            ? 'Main Building'
+            : zk === 'annexes'
+              ? 'Annexes'
+              : 'Boundary Wall';
+
+        target.conflicts.push({
+          fileName,
+          pageNumber,
+          discipline,
+          zone: zk,
+          detectedQuantity: incZoneQty,
+          quantitySource,
+          dimensionFormula: finalFormula,
+          noteAr: `تعارض في نفس المنطقة (${zoneAr}) ونفس التخصص: قيمة ${incZoneQty} ${normalizedUnit} في ${fileName} (ص ${pageNumber}) مقابل ${existingZoneQty} ${normalizedUnit}.`,
+          noteEn: `Same-zone (${zoneEn}) & same-sheet conflict: ${incZoneQty} ${normalizedUnit} in ${fileName} (p.${pageNumber}) vs ${existingZoneQty} ${normalizedUnit}.`,
+        });
+        target.possibleDuplicate = true;
+        if (target.responsibility !== 'by_owner') {
+          target.auditStatus = 'needs_audit';
+        }
+        conflictsDetected++;
+      }
+    }
   }
 
   return {
@@ -1102,9 +1513,7 @@ export function mergeExtractedBoqItems(
 
 /**
  * Re-orders all items cleanly across standard sections 01..16 (and 7.1/7.2/7.3)
- * in exact catalog order, preserves canonical catalog SNs verbatim (1.1, 4.2,
- * 4.3, 4.5, 4.6, 4.9, 5.1..5.4, 6.1..6.4, 7.1.x, 16.6..16.8), and assigns
- * collision-free ascending codes to any uncatalogued or placeholder rows.
+ * in exact catalog order, preserving canonical catalog SNs verbatim.
  */
 export function regenerateBoqSerialCodes(items: BoqItem[]): BoqItem[] {
   const ordered: BoqItem[] = [];
@@ -1169,92 +1578,54 @@ export function regenerateBoqSerialCodes(items: BoqItem[]): BoqItem[] {
     }
   }
 
-  const knownCatIds = new Set(BOQ_CATEGORIES.map((c) => c.id));
-  const extraCatItems = items.filter((it) => !knownCatIds.has(it.categoryId));
-  if (extraCatItems.length > 0) {
-    assignBucketCodes('16', extraCatItems);
-  }
-
   return ordered;
 }
 
 /**
- * Ensures all 16 standard sections are represented in order whenever the BOQ
- * has extracted items: removes untouched placeholders once real items exist
- * in a section, inserts a clear qty=0 / needs_audit reminder row for empty
- * sections, and guarantees preserved catalog SNs & unique extra codes.
+ * Locks BOQ strictly to the verbatim catalog entries across Sections 01..16.
+ * NEVER creates "Review Required: No items extracted..." placeholder rows and
+ * NEVER deletes or merges any canonical catalog item.
  */
 export function ensureAll16SectionsPopulated(items: BoqItem[]): BoqItem[] {
   if (items.length === 0) return [];
 
-  const normalizedItems = items.map((it) => normalizeBoqItemFields(it));
-
-  const categoriesWithRealItems = new Set(
-    normalizedItems
-      .filter(
-        (it) =>
-          !it.isSectionPlaceholder &&
-          !it.canonicalKey.startsWith('placeholder_section_')
-      )
-      .map((it) => it.categoryId)
+  const nonPlaceholders = items.filter(
+    (it) =>
+      !it.isSectionPlaceholder &&
+      !it.canonicalKey.startsWith('placeholder_section_')
   );
 
-  // Drop stale untouched placeholder rows when real items are present in the same section
-  const cleaned = normalizedItems.filter((it) => {
-    const isPlaceholder =
-      Boolean(it.isSectionPlaceholder) ||
-      it.canonicalKey.startsWith('placeholder_section_');
-    if (!isPlaceholder) return true;
-    const isUntouched = it.quantity === 0 && it.auditStatus === 'needs_audit';
-    if (categoriesWithRealItems.has(it.categoryId) && isUntouched) {
-      return false;
-    }
-    return true;
-  });
-
-  const populatedCats = new Set(cleaned.map((it) => it.categoryId));
-
-  for (const cat of BOQ_CATEGORIES) {
-    if (!populatedCats.has(cat.id)) {
-      cleaned.push({
-        id: `placeholder_sec_${cat.id}`,
-        code: `${Number(cat.id)}.1`,
-        canonicalKey: `placeholder_section_${cat.id}`,
-        categoryId: cat.id,
-        subCategory: cat.id === '07' ? '7.1' : undefined,
-        discipline: cat.defaultDiscipline,
-        nameAr: `بند مراجعة: لم تُستخرج بنود لقسم (${cat.nameAr}) — يرجى التحقق من المخطط`,
-        nameEn: `Review Required: No items extracted for ${cat.nameEn}`,
-        unit: 'LS',
-        quantity: 0,
-        zones: { mainBuilding: 0, annexes: 0, boundaryWall: 0 },
-        sourceBoxes: [],
-        dimensionFormula:
-          'لم تُستخرج كميات من اللوحات — يرجى مراجعة القسم وإدخال الكمية أو اعتماد 0',
-        quantitySource: 'غير مكتمل',
-        missingDimensionNote: 'قسم فارغ في المخرجات — يتطلب مراجعة المهندس',
-        possibleDuplicate: false,
-        isSectionPlaceholder: true,
-        psPcRate: null,
-        unitPrice: 0,
-        savedUnitPrice: 0,
-        responsibility: 'priced',
-        auditStatus: 'needs_audit',
-        sourceFile: {
-          fileName: 'مراجعة الأقسام الـ 16',
-          pageNumber: 1,
-        },
-        conflicts: [],
-      });
+  // If draft only contained legacy placeholder rows and zero real items, return clean catalog
+  const byCatalogKey = new Map<string, BoqItem>();
+  for (const rawItem of nonPlaceholders) {
+    const normalized = normalizeBoqItemFields(rawItem);
+    const ref = resolveCatalogEntryForItem(normalized);
+    if (!ref) continue;
+    const existing = byCatalogKey.get(ref.key);
+    if (!existing) {
+      byCatalogKey.set(ref.key, normalized);
+    } else if (normalized.quantity > existing.quantity) {
+      byCatalogKey.set(ref.key, normalized);
     }
   }
 
-  return regenerateBoqSerialCodes(cleaned);
+  const lockedItems: BoqItem[] = REFERENCE_BOQ_CATALOG.map((ref) => {
+    const matched = byCatalogKey.get(ref.key);
+    if (matched) {
+      return {
+        ...matched,
+        isSectionPlaceholder: false,
+      };
+    }
+    return createEmptyCatalogItem(ref);
+  });
+
+  return regenerateBoqSerialCodes(lockedItems);
 }
 
 /**
- * Infers building typology ('villa' | 'warehouse' | 'boundary_only') from
- * extracted BOQ items when set to 'auto'.
+ * Infers building structural system hint ('villa' | 'warehouse' | 'boundary_only')
+ * strictly from actual BOQ quantities when needed by downstream reporting.
  */
 export function inferProjectTypology(
   items: BoqItem[],
@@ -1264,22 +1635,31 @@ export function inferProjectTypology(
   if (active.length === 0) return aiHint || 'villa';
 
   const combinedText = active
-    .map((i) => `${i.nameAr} ${i.nameEn} ${i.canonicalKey}`)
+    .map((i) => `${i.nameAr} ${i.nameEn} ${i.canonicalKey} ${i.dimensionFormula || ''}`)
     .join(' ')
     .toLowerCase();
 
-  const hasWarehouseSignals =
+  const slabItem = items.find((i) => i.canonicalKey === '05_rcc_slabs');
+  const hasSteelSignals =
+    (slabItem &&
+      slabItem.quantity === 0 &&
+      Boolean(
+        slabItem.dimensionFormula &&
+          (slabItem.dimensionFormula.includes('حديد') ||
+            slabItem.dimensionFormula.includes('portal') ||
+            slabItem.dimensionFormula.includes('truss') ||
+            slabItem.dimensionFormula.includes('metal'))
+      )) ||
     combinedText.includes('portal frame') ||
     combinedText.includes('truss') ||
     combinedText.includes('شبرة') ||
     combinedText.includes('مستودع') ||
     combinedText.includes('جمالون') ||
     combinedText.includes('warehouse') ||
-    combinedText.includes('loading') ||
     combinedText.includes('هيكل معدني') ||
     combinedText.includes('steel structure');
 
-  if (hasWarehouseSignals) return 'warehouse';
+  if (hasSteelSignals) return 'warehouse';
 
   const coreBuildingCats = new Set(['05', '06', '07', '09', '10', '15']);
   const hasCoreBuildingItems = active.some((i) =>
@@ -1289,7 +1669,6 @@ export function inferProjectTypology(
     combinedText.includes('سور') ||
     combinedText.includes('boundary') ||
     combinedText.includes('fence') ||
-    combinedText.includes('شداد') ||
     combinedText.includes('بواب');
 
   if (!hasCoreBuildingItems && hasBoundarySignals) {
